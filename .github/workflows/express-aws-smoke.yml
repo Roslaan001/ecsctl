@@ -57,7 +57,7 @@ jobs:
           cache: true
 
       - name: Configure AWS credentials with OIDC
-        uses: aws-actions/configure-aws-credentials@v6.3.0
+        uses: aws-actions/configure-aws-credentials@v6.3.2
         with:
           role-to-assume: ${{ secrets.AWS_SMOKE_ROLE_ARN }}
           aws-region: ${{ inputs.aws_region }}
