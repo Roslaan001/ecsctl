@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"bufio"
-	"context"
 	"fmt"
 	"os"
 	"strings"
@@ -43,7 +42,8 @@ var deleteClusterCmd = &cobra.Command{
 		if err := confirmDelete(cmd, "cluster", clusterName); err != nil {
 			return err
 		}
-		session, err := beginStateSession(context.Background())
+		ctx := cmd.Context()
+		session, err := beginStateSession(ctx)
 		if err != nil {
 			return fmt.Errorf("locking remote state: %w", err)
 		}
@@ -51,20 +51,20 @@ var deleteClusterCmd = &cobra.Command{
 			defer closeStateSessionOnReturn(session, &runErr, "releasing remote state lock")
 		}
 
-		client, err := aws.NewECSClient(context.Background(), region, profile)
+		client, err := aws.NewECSClient(ctx, region, profile)
 		if err != nil {
 			return fmt.Errorf("creating AWS client: %w", err)
 		}
 		var clusterARN string
 		if session != nil {
-			clusterARN, err = client.ClusterARN(context.Background(), clusterName)
+			clusterARN, err = client.ClusterARN(ctx, clusterName)
 			if err != nil {
 				return err
 			}
 		}
 
 		fmt.Printf("Deleting cluster %q...\n", clusterName)
-		if err := client.DeleteCluster(context.Background(), clusterName, deleteForce); err != nil {
+		if err := client.DeleteCluster(ctx, clusterName, deleteForce); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			return err
 		}
@@ -96,7 +96,8 @@ var deleteServiceCmd = &cobra.Command{
 		if err := confirmDelete(cmd, "service", serviceName); err != nil {
 			return err
 		}
-		session, err := beginStateSession(context.Background())
+		ctx := cmd.Context()
+		session, err := beginStateSession(ctx)
 		if err != nil {
 			return fmt.Errorf("locking remote state: %w", err)
 		}
@@ -104,20 +105,20 @@ var deleteServiceCmd = &cobra.Command{
 			defer closeStateSessionOnReturn(session, &runErr, "releasing remote state lock")
 		}
 
-		client, err := aws.NewECSClient(context.Background(), region, profile)
+		client, err := aws.NewECSClient(ctx, region, profile)
 		if err != nil {
 			return fmt.Errorf("creating AWS client: %w", err)
 		}
 		var serviceARN string
 		if session != nil {
-			serviceARN, err = client.ServiceARN(context.Background(), deleteCluster, serviceName)
+			serviceARN, err = client.ServiceARN(ctx, deleteCluster, serviceName)
 			if err != nil {
 				return err
 			}
 		}
 
 		fmt.Printf("Deleting service %q from cluster %q...\n", serviceName, deleteCluster)
-		if err := client.DeleteService(context.Background(), deleteCluster, serviceName); err != nil {
+		if err := client.DeleteService(ctx, deleteCluster, serviceName); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			return err
 		}

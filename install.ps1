@@ -105,6 +105,25 @@ if ($ActualHash -ne $ExpectedHash) {
 }
 Write-Host "SHA-256 checksum verified."
 
+# Verify GitHub release artifact attestation when gh CLI is available (or required via ECSCTL_VERIFY_ATTESTATION=1)
+if (Get-Command "gh" -ErrorAction SilentlyContinue) {
+    Write-Host "Verifying GitHub artifact attestation..."
+    & gh attestation verify $ZipPath --repo $Repo 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "GitHub artifact attestation verified."
+    } elseif ($env:ECSCTL_VERIFY_ATTESTATION -eq "1") {
+        Remove-Item -Recurse -Force $TempDir -ErrorAction SilentlyContinue
+        Write-Error "GitHub artifact attestation verification failed for $FileName."
+        Exit 1
+    } else {
+        Write-Warning "GitHub artifact attestation could not be verified (run 'gh auth login' or set ECSCTL_VERIFY_ATTESTATION=1 to enforce)."
+    }
+} elseif ($env:ECSCTL_VERIFY_ATTESTATION -eq "1") {
+    Remove-Item -Recurse -Force $TempDir -ErrorAction SilentlyContinue
+    Write-Error "ECSCTL_VERIFY_ATTESTATION=1 requires GitHub CLI (gh) to verify release provenance."
+    Exit 1
+}
+
 Write-Host "Extracting archive..."
 try {
     Expand-Archive -Path $ZipPath -DestinationPath $TempDir -Force

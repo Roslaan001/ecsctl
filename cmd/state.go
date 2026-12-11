@@ -2,12 +2,17 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awscfg "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 	ecsaws "github.com/roslaan001/ecsctl/pkg/aws"
 	"github.com/roslaan001/ecsctl/pkg/config"
 	"github.com/roslaan001/ecsctl/pkg/localconfig"
@@ -22,7 +27,11 @@ var stateCmd = &cobra.Command{
 	Short: "Manage ecsctl remote state",
 }
 
-var stateUnlockForce bool
+var (
+	stateUnlockForce  bool
+	stateUnlockLockID string
+	stateUnlockYes    bool
+)
 
 var stateUnlockCmd = &cobra.Command{
 	Use:   "unlock",
@@ -32,19 +41,20 @@ var stateUnlockCmd = &cobra.Command{
 		if !stateUnlockForce {
 			return fmt.Errorf("refusing to remove a state lock without --force")
 		}
+		ctx := cmd.Context()
 		localCfg, err := localconfig.Load()
 		if err != nil {
 			return err
 		}
-		_, activeCtx, err := localCfg.GetActiveContext(stateContext)
+		ctxName, activeCtx, err := localCfg.GetActiveContext(stateContext)
 		if err != nil {
 			return err
 		}
-		backend, err := state.NewBackend(context.Background(), activeCtx.Bucket, activeCtx.Key, activeCtx.Region, activeCtx.Profile, activeCtx.KmsKeyID)
+		backend, err := state.NewBackend(ctx, activeCtx.Bucket, activeCtx.Key, activeCtx.Region, activeCtx.Profile, activeCtx.KmsKeyID)
 		if err != nil {
 			return err
 		}
-		info, err := backend.LockInfo(context.Background())
+		info, err := backend.LockInfo(ctx)
 		if err != nil {
 			return fmt.Errorf("reading lock info: %w", err)
 		}
@@ -52,7 +62,12 @@ var stateUnlockCmd = &cobra.Command{
 			fmt.Println("No state lock is present.")
 			return nil
 		}
-		if err := backend.ForceUnlock(context.Background()); err != nil {
+		if stateUnlockLockID == "" && !stateUnlockYes {
+			if err := confirmDelete(cmd, "state lock for context", ctxName); err != nil {
+				return err
+			}
+		}
+		if err := backend.ForceUnlockWithID(ctx, stateUnlockLockID); err != nil {
 			return fmt.Errorf("removing state lock held by %s: %w", info, err)
 		}
 		fmt.Printf("Removed state lock held by %s.\n", info)
@@ -71,13 +86,155 @@ var (
 	stateInitKmsKey  string
 )
 
+type stateBucketHardener interface {
+	PutBucketVersioning(ctx context.Context, params *s3.PutBucketVersioningInput, optFns ...func(*s3.Options)) (*s3.PutBucketVersioningOutput, error)
+	PutPublicAccessBlock(ctx context.Context, params *s3.PutPublicAccessBlockInput, optFns ...func(*s3.Options)) (*s3.PutPublicAccessBlockOutput, error)
+	PutBucketEncryption(ctx context.Context, params *s3.PutBucketEncryptionInput, optFns ...func(*s3.Options)) (*s3.PutBucketEncryptionOutput, error)
+	GetBucketPolicy(ctx context.Context, params *s3.GetBucketPolicyInput, optFns ...func(*s3.Options)) (*s3.GetBucketPolicyOutput, error)
+	PutBucketPolicy(ctx context.Context, params *s3.PutBucketPolicyInput, optFns ...func(*s3.Options)) (*s3.PutBucketPolicyOutput, error)
+}
+
+func awsPartitionForRegion(region string) string {
+	switch {
+	case strings.HasPrefix(region, "cn-"):
+		return "aws-cn"
+	case strings.HasPrefix(region, "us-gov-"):
+		return "aws-us-gov"
+	default:
+		return "aws"
+	}
+}
+
+func tlsOnlyBucketPolicy(bucket, region string) (string, error) {
+	partition := awsPartitionForRegion(region)
+	bucketARN := fmt.Sprintf("arn:%s:s3:::%s", partition, bucket)
+	doc := map[string]any{
+		"Version": "2012-10-17",
+		"Statement": []map[string]any{
+			{
+				"Sid":       "DenyInsecureTransport",
+				"Effect":    "Deny",
+				"Principal": "*",
+				"Action":    "s3:*",
+				"Resource":  []string{bucketARN, bucketARN + "/*"},
+				"Condition": map[string]any{
+					"Bool": map[string]any{
+						"aws:SecureTransport": "false",
+					},
+				},
+			},
+		},
+	}
+	b, err := json.Marshal(doc)
+	if err != nil {
+		return "", fmt.Errorf("marshalling TLS-only bucket policy: %w", err)
+	}
+	return string(b), nil
+}
+
+func isNoSuchBucketPolicy(err error) bool {
+	var apiErr smithy.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode() == "NoSuchBucketPolicy"
+}
+
+func hardenStateBucket(ctx context.Context, s3Client stateBucketHardener, bucket, region, kmsKeyID string, bucketCreated bool) error {
+	// Enable versioning so state history is preserved
+	if _, err := s3Client.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{
+		Bucket: aws.String(bucket),
+		VersioningConfiguration: &s3types.VersioningConfiguration{
+			Status: s3types.BucketVersioningStatusEnabled,
+		},
+	}); err != nil {
+		return fmt.Errorf("enabling versioning: %w", err)
+	}
+	fmt.Println("✓ Versioning enabled.")
+
+	// Block all public access to the state bucket
+	if _, err := s3Client.PutPublicAccessBlock(ctx, &s3.PutPublicAccessBlockInput{
+		Bucket: aws.String(bucket),
+		PublicAccessBlockConfiguration: &s3types.PublicAccessBlockConfiguration{
+			BlockPublicAcls:       aws.Bool(true),
+			IgnorePublicAcls:      aws.Bool(true),
+			BlockPublicPolicy:     aws.Bool(true),
+			RestrictPublicBuckets: aws.Bool(true),
+		},
+	}); err != nil {
+		return fmt.Errorf("enabling S3 Public Access Block: %w", err)
+	}
+	fmt.Println("✓ Public Access Block enabled.")
+
+	// Enforce default server-side encryption
+	var sseRule s3types.ServerSideEncryptionRule
+	if kmsKeyID != "" {
+		sseRule = s3types.ServerSideEncryptionRule{
+			ApplyServerSideEncryptionByDefault: &s3types.ServerSideEncryptionByDefault{
+				SSEAlgorithm:   s3types.ServerSideEncryptionAwsKms,
+				KMSMasterKeyID: aws.String(kmsKeyID),
+			},
+			BucketKeyEnabled: aws.Bool(true),
+		}
+	} else {
+		sseRule = s3types.ServerSideEncryptionRule{
+			ApplyServerSideEncryptionByDefault: &s3types.ServerSideEncryptionByDefault{
+				SSEAlgorithm: s3types.ServerSideEncryptionAes256,
+			},
+		}
+	}
+	if _, err := s3Client.PutBucketEncryption(ctx, &s3.PutBucketEncryptionInput{
+		Bucket: aws.String(bucket),
+		ServerSideEncryptionConfiguration: &s3types.ServerSideEncryptionConfiguration{
+			Rules: []s3types.ServerSideEncryptionRule{sseRule},
+		},
+	}); err != nil {
+		return fmt.Errorf("enabling default bucket encryption: %w", err)
+	}
+	if kmsKeyID != "" {
+		fmt.Println("✓ Default SSE-KMS encryption enabled.")
+	} else {
+		fmt.Println("✓ Default SSE-S3 encryption enabled.")
+		fmt.Fprintln(os.Stderr, "Warning: state bucket initialized without --kms-key-id; consider configuring a customer-managed KMS key for sensitive state data.")
+	}
+
+	// Enforce TLS-only access (aws:SecureTransport)
+	applyPolicy := bucketCreated
+	if !bucketCreated {
+		existing, err := s3Client.GetBucketPolicy(ctx, &s3.GetBucketPolicyInput{
+			Bucket: aws.String(bucket),
+		})
+		if err != nil {
+			if isNoSuchBucketPolicy(err) {
+				applyPolicy = true
+			} else {
+				return fmt.Errorf("checking existing bucket policy: %w", err)
+			}
+		} else if existing != nil && !strings.Contains(aws.ToString(existing.Policy), "aws:SecureTransport") {
+			fmt.Fprintf(os.Stderr, "Warning: existing bucket policy on s3://%s does not enforce aws:SecureTransport; add a Deny statement for insecure transport.\n", bucket)
+		}
+	}
+	if applyPolicy {
+		policy, err := tlsOnlyBucketPolicy(bucket, region)
+		if err != nil {
+			return err
+		}
+		if _, err := s3Client.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{
+			Bucket: aws.String(bucket),
+			Policy: aws.String(policy),
+		}); err != nil {
+			return fmt.Errorf("applying TLS-only bucket policy: %w", err)
+		}
+		fmt.Println("✓ TLS-only bucket policy enforced (aws:SecureTransport).")
+	}
+
+	return nil
+}
+
 var stateInitCmd = &cobra.Command{
 	Use:   "init",
 	Short: "Initialise a remote state backend (S3 bucket) and save it as a named context",
 	Example: `  ecsctl state init --context prod --bucket my-ecsctl-prod-state --region eu-west-2
   ecsctl state init --context staging --bucket my-ecsctl-staging-state --region eu-west-1`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		ctx := context.Background()
+		ctx := cmd.Context()
 
 		// Load AWS config
 		var opts []func(*awscfg.LoadOptions) error
@@ -93,6 +250,7 @@ var stateInitCmd = &cobra.Command{
 
 		// Create bucket if it doesn't already exist
 		fmt.Printf("Checking bucket s3://%s...\n", stateInitBucket)
+		bucketCreated := false
 		_, err = s3Client.HeadBucket(ctx, &s3.HeadBucketInput{
 			Bucket: aws.String(stateInitBucket),
 		})
@@ -111,22 +269,15 @@ var stateInitCmd = &cobra.Command{
 			if _, err := s3Client.CreateBucket(ctx, createInput); err != nil {
 				return fmt.Errorf("creating bucket: %w", err)
 			}
+			bucketCreated = true
 			fmt.Printf("✓ Bucket s3://%s created.\n", stateInitBucket)
 		} else {
 			fmt.Printf("✓ Bucket s3://%s already exists.\n", stateInitBucket)
 		}
 
-		// Enable versioning so state history is preserved
-		_, err = s3Client.PutBucketVersioning(ctx, &s3.PutBucketVersioningInput{
-			Bucket: aws.String(stateInitBucket),
-			VersioningConfiguration: &s3types.VersioningConfiguration{
-				Status: s3types.BucketVersioningStatusEnabled,
-			},
-		})
-		if err != nil {
-			return fmt.Errorf("enabling versioning: %w", err)
+		if err := hardenStateBucket(ctx, s3Client, stateInitBucket, stateInitRegion, stateInitKmsKey, bucketCreated); err != nil {
+			return err
 		}
-		fmt.Println("✓ Versioning enabled.")
 
 		// Default key prefix to the context name if not specified
 		if stateInitKey == "" {
@@ -604,6 +755,8 @@ var stateConfigCmd = &cobra.Command{
 
 func init() {
 	stateUnlockCmd.Flags().BoolVar(&stateUnlockForce, "force", false, "Confirm removal of the current state lock")
+	stateUnlockCmd.Flags().StringVar(&stateUnlockLockID, "lock-id", "", "Expected lock ID to verify before force-unlocking")
+	stateUnlockCmd.Flags().BoolVar(&stateUnlockYes, "yes", false, "Skip the interactive confirmation prompt when --lock-id is not supplied")
 	stateCmd.AddCommand(stateUnlockCmd)
 
 	// state init flags

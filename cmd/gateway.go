@@ -28,8 +28,10 @@ var (
 	gatewayTags               []string
 	gatewayShowResources      bool
 
-	assocGateway string
-	assocCluster string
+	assocGateway   string
+	assocCluster   string
+	disassocDryRun bool
+	disassocYes    bool
 )
 
 // gatewayCmd is the parent for the dedicated 'ecsctl gateway' command group.
@@ -94,7 +96,8 @@ var createGatewayCmd = &cobra.Command{
 			}
 		}
 
-		session, err := beginStateSession(context.Background())
+		ctx := cmd.Context()
+		session, err := beginStateSession(ctx)
 		if err != nil {
 			return fmt.Errorf("locking remote state: %w", err)
 		}
@@ -102,13 +105,13 @@ var createGatewayCmd = &cobra.Command{
 			defer closeStateSessionOnReturn(session, &runErr, "releasing remote state lock")
 		}
 
-		client, err := aws.NewECSClient(context.Background(), region, profile)
+		client, err := aws.NewECSClient(ctx, region, profile)
 		if err != nil {
 			return fmt.Errorf("creating AWS client: %w", err)
 		}
 
 		fmt.Printf("Creating gateway %q...\n", cfg.Name)
-		arn, err := client.CreateGateway(context.Background(), cfg)
+		arn, err := client.CreateGateway(ctx, cfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			return err
@@ -161,7 +164,8 @@ var deleteGatewayCmd = &cobra.Command{
 			return err
 		}
 
-		session, err := beginStateSession(context.Background())
+		ctx := cmd.Context()
+		session, err := beginStateSession(ctx)
 		if err != nil {
 			return fmt.Errorf("locking remote state: %w", err)
 		}
@@ -169,13 +173,13 @@ var deleteGatewayCmd = &cobra.Command{
 			defer closeStateSessionOnReturn(session, &runErr, "releasing remote state lock")
 		}
 
-		client, err := aws.NewECSClient(context.Background(), region, profile)
+		client, err := aws.NewECSClient(ctx, region, profile)
 		if err != nil {
 			return fmt.Errorf("creating AWS client: %w", err)
 		}
 
 		fmt.Printf("Deleting gateway %q...\n", nameOrArn)
-		if err := client.DeleteGateway(context.Background(), nameOrArn); err != nil {
+		if err := client.DeleteGateway(ctx, nameOrArn); err != nil {
 			return err
 		}
 
@@ -330,12 +334,22 @@ var disassociateGatewayCmd = &cobra.Command{
 		if assocCluster == "" {
 			return fmt.Errorf("--cluster is required")
 		}
-		client, err := aws.NewECSClient(context.Background(), region, profile)
+		if disassocDryRun {
+			fmt.Printf("[dry-run] Would disassociate gateway %q from cluster %q.\n", assocGateway, assocCluster)
+			return nil
+		}
+		if !disassocYes {
+			if err := confirmDelete(cmd, "gateway cluster association", assocCluster); err != nil {
+				return err
+			}
+		}
+		ctx := cmd.Context()
+		client, err := aws.NewECSClient(ctx, region, profile)
 		if err != nil {
 			return err
 		}
 		fmt.Printf("Disassociating gateway %q from cluster %q...\n", assocGateway, assocCluster)
-		if err := client.DisassociateGatewayFromCluster(context.Background(), assocGateway, assocCluster); err != nil {
+		if err := client.DisassociateGatewayFromCluster(ctx, assocGateway, assocCluster); err != nil {
 			return err
 		}
 		fmt.Printf("✓ Disassociated gateway %q from cluster %q.\n", assocGateway, assocCluster)
@@ -392,6 +406,8 @@ func init() {
 
 	disassociateGatewayCmd.Flags().StringVar(&assocGateway, "gateway", "", "Gateway name or ARN")
 	disassociateGatewayCmd.Flags().StringVar(&assocCluster, "cluster", "", "Cluster name or ARN")
+	disassociateGatewayCmd.Flags().BoolVar(&disassocDryRun, "dry-run", false, "Show what would be disassociated without calling AWS")
+	disassociateGatewayCmd.Flags().BoolVar(&disassocYes, "yes", false, "Skip the confirmation prompt (required in non-interactive use)")
 	_ = disassociateGatewayCmd.MarkFlagRequired("gateway")
 	_ = disassociateGatewayCmd.MarkFlagRequired("cluster")
 

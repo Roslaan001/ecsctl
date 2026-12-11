@@ -38,24 +38,79 @@ type ec2ClusterNames struct {
 	profile          string
 }
 
+// EC2ClusterOptions configures networking and capacity for an EC2-backed ECS cluster.
+type EC2ClusterOptions struct {
+	InstanceType      string
+	InstanceCount     int32
+	Subnets           []string
+	SecurityGroups    []string
+	AssociatePublicIP *bool
+}
+
+func ec2ClusterUserData(clusterName string) (string, error) {
+	if err := ecscfg.ValidateClusterName(clusterName); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("#!/bin/bash\nprintf 'ECS_CLUSTER=%s\\nECS_LOGLEVEL=info\\n' '%s' >> /etc/ecs/ecs.config\n", "%s", clusterName), nil
+}
+
 // CreateEC2Cluster creates an ECS cluster backed by a managed EC2 Auto Scaling
-// group. It uses public subnets in the account's default VPC and an ECS-optimized
-// Amazon Linux 2023 AMI. The default capacity provider strategy targets EC2.
-func (c *Client) CreateEC2Cluster(ctx context.Context, cfg *ecscfg.ClusterConfig, instanceType string, instanceCount int32) (runErr error) {
+// group using the account's default VPC.
+func (c *Client) CreateEC2Cluster(ctx context.Context, cfg *ecscfg.ClusterConfig, instanceType string, instanceCount int32) error {
+	return c.CreateEC2ClusterWithOptions(ctx, cfg, EC2ClusterOptions{
+		InstanceType:  instanceType,
+		InstanceCount: instanceCount,
+	})
+}
+
+// CreateEC2ClusterWithOptions creates an ECS cluster backed by a managed EC2 Auto Scaling
+// group. When Subnets/SecurityGroups are supplied, instances are launched in the custom
+// network (without public IPs by default unless AssociatePublicIP is set to true).
+func (c *Client) CreateEC2ClusterWithOptions(ctx context.Context, cfg *ecscfg.ClusterConfig, opts EC2ClusterOptions) (runErr error) {
 	if c.ec2 == nil || c.awsScaling == nil || c.iam == nil || c.ssm == nil {
 		return fmt.Errorf("EC2 cluster provisioning is unavailable on this AWS client")
 	}
+	if err := ecscfg.ValidateClusterName(cfg.Name); err != nil {
+		return err
+	}
+	instanceType := opts.InstanceType
 	if instanceType == "" {
 		instanceType = "t3.small"
 	}
+	instanceCount := opts.InstanceCount
 	if instanceCount < 1 {
 		instanceCount = 1
 	}
 
 	names := namesForEC2Cluster(cfg.Name)
-	vpcID, subnetIDs, securityGroupID, err := c.defaultVPCNetwork(ctx)
-	if err != nil {
-		return err
+	var vpcID string
+	var subnetIDs []string
+	var securityGroupIDs []string
+	associatePublicIP := false
+
+	if len(opts.Subnets) > 0 || len(opts.SecurityGroups) > 0 {
+		if len(opts.Subnets) == 0 || len(opts.SecurityGroups) == 0 {
+			return fmt.Errorf("custom EC2 cluster networking requires both subnets and security groups")
+		}
+		vpcID = "custom"
+		subnetIDs = opts.Subnets
+		securityGroupIDs = opts.SecurityGroups
+		if opts.AssociatePublicIP != nil {
+			associatePublicIP = *opts.AssociatePublicIP
+		}
+	} else {
+		var defaultSG string
+		var err error
+		vpcID, subnetIDs, defaultSG, err = c.defaultVPCNetwork(ctx)
+		if err != nil {
+			return err
+		}
+		securityGroupIDs = []string{defaultSG}
+		if opts.AssociatePublicIP != nil {
+			associatePublicIP = *opts.AssociatePublicIP
+		} else {
+			associatePublicIP = true
+		}
 	}
 	ami, err := c.ecsOptimizedAMI(ctx)
 	if err != nil {
@@ -117,7 +172,10 @@ func (c *Client) CreateEC2Cluster(ctx context.Context, cfg *ecscfg.ClusterConfig
 		return err
 	}
 
-	userData := fmt.Sprintf("#!/bin/bash\necho ECS_CLUSTER=%q >> /etc/ecs/ecs.config\necho ECS_LOGLEVEL=info >> /etc/ecs/ecs.config\n", cfg.Name)
+	userData, err := ec2ClusterUserData(cfg.Name)
+	if err != nil {
+		return err
+	}
 	ltOut, err := c.ec2.CreateLaunchTemplate(ctx, &ec2.CreateLaunchTemplateInput{
 		LaunchTemplateName: awssdk.String(names.launchTemplate),
 		VersionDescription: awssdk.String("ecsctl EC2 cluster defaults"),
@@ -130,8 +188,8 @@ func (c *Client) CreateEC2Cluster(ctx context.Context, cfg *ecscfg.ClusterConfig
 			UserData: awssdk.String(base64.StdEncoding.EncodeToString([]byte(userData))),
 			NetworkInterfaces: []ec2Types.LaunchTemplateInstanceNetworkInterfaceSpecificationRequest{{
 				DeviceIndex:              awssdk.Int32(0),
-				Groups:                   []string{securityGroupID},
-				AssociatePublicIpAddress: awssdk.Bool(true),
+				Groups:                   securityGroupIDs,
+				AssociatePublicIpAddress: awssdk.Bool(associatePublicIP),
 			}},
 			MetadataOptions: &ec2Types.LaunchTemplateInstanceMetadataOptionsRequest{HttpTokens: ec2Types.LaunchTemplateHttpTokensStateRequired},
 		},

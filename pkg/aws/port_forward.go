@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -15,6 +16,24 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 )
+
+var validAWSRegionRe = regexp.MustCompile(`^[a-z]{2}(?:-[a-z]+)+-\d+$`)
+
+func ssmEndpointForRegion(region string) (string, error) {
+	if custom := strings.TrimSpace(os.Getenv("AWS_ENDPOINT_URL_SSM")); custom != "" {
+		return custom, nil
+	}
+	if custom := strings.TrimSpace(os.Getenv("AWS_ENDPOINT_URL")); custom != "" {
+		return custom, nil
+	}
+	if !validAWSRegionRe.MatchString(region) {
+		return "", fmt.Errorf("invalid AWS region %q for SSM endpoint", region)
+	}
+	if strings.HasPrefix(region, "cn-") {
+		return fmt.Sprintf("https://ssm.%s.amazonaws.com.cn", region), nil
+	}
+	return fmt.Sprintf("https://ssm.%s.amazonaws.com", region), nil
+}
 
 // PortForwardOptions holds options for port forwarding to an ECS task container.
 type PortForwardOptions struct {
@@ -157,7 +176,10 @@ func (c *Client) PortForward(ctx context.Context, opts PortForwardOptions) error
 		return fmt.Errorf("marshaling session input: %w", err)
 	}
 
-	endpoint := fmt.Sprintf("https://ssm.%s.amazonaws.com", c.region)
+	endpoint, err := ssmEndpointForRegion(c.region)
+	if err != nil {
+		return err
+	}
 
 	fmt.Printf("Forwarding from 127.0.0.1:%d -> container port %d (task: %s, container: %s)\n",
 		opts.LocalPort, opts.ContainerPort, cleanTaskID, awssdk.ToString(targetContainer.Name))

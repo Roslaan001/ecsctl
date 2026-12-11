@@ -125,6 +125,23 @@ if [ "$(printf '%s' "$EXPECTED_SHA256" | tr '[:upper:]' '[:lower:]')" != "$(prin
 fi
 echo "SHA-256 checksum verified."
 
+# Verify GitHub release artifact attestation when gh CLI is available (or required via ECSCTL_VERIFY_ATTESTATION=1)
+if command -v gh >/dev/null 2>&1; then
+    echo "Verifying GitHub artifact attestation..."
+    if gh attestation verify "$TARBALL" --repo "$REPO" >/dev/null 2>&1; then
+        echo "GitHub artifact attestation verified."
+    else
+        if [ "${ECSCTL_VERIFY_ATTESTATION:-0}" = "1" ]; then
+            echo "Error: GitHub artifact attestation verification failed for $FILENAME." >&2
+            exit 1
+        fi
+        echo "Warning: GitHub artifact attestation could not be verified (ensure 'gh auth login' or set ECSCTL_VERIFY_ATTESTATION=1 to enforce)." >&2
+    fi
+elif [ "${ECSCTL_VERIFY_ATTESTATION:-0}" = "1" ]; then
+    echo "Error: ECSCTL_VERIFY_ATTESTATION=1 requires GitHub CLI (gh) to verify release provenance." >&2
+    exit 1
+fi
+
 echo "Extracting binary..."
 tar -xzf "$TARBALL" -C "$TMP_DIR"
 
@@ -149,8 +166,8 @@ elif [ -w "$TARGET_DIR" ]; then
     chmod +x "$TARGET_DIR/$BINARY"
     INSTALLED=1
 else
-    if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
-        echo "Installing to $TARGET_DIR (requires sudo)..."
+    if [ "${ECSCTL_USE_SUDO:-0}" = "1" ] && [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+        echo "Installing to $TARGET_DIR (ECSCTL_USE_SUDO=1)..."
         if sudo cp "$TMP_DIR/$BINARY" "$TARGET_DIR/$BINARY" 2>/dev/null && sudo chmod +x "$TARGET_DIR/$BINARY" 2>/dev/null; then
             INSTALLED=1
         fi
@@ -158,7 +175,7 @@ else
 
     if [ "$INSTALLED" -eq 0 ]; then
         TARGET_DIR="$HOME/.local/bin"
-        echo "Installing to $TARGET_DIR (no sudo required)..."
+        echo "Installing to $TARGET_DIR (no sudo required; set ECSCTL_USE_SUDO=1 to install into /usr/local/bin)..."
         mkdir -p "$TARGET_DIR"
         cp "$TMP_DIR/$BINARY" "$TARGET_DIR/$BINARY"
         chmod +x "$TARGET_DIR/$BINARY"

@@ -1,13 +1,14 @@
 package cmd
 
 import (
-	"context"
+	"bytes"
 	"encoding/json"
 	"fmt"
-	"os"
+	"io"
 
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
 	"github.com/roslaan001/ecsctl/pkg/aws"
+	"github.com/roslaan001/ecsctl/pkg/config"
 	"github.com/spf13/cobra"
 )
 
@@ -15,24 +16,31 @@ var taskDefinitionFile, runTaskCluster, runTaskDefinition, runTaskPublicIP, stop
 var runTaskCount int32
 var runTaskLaunchType string
 var runTaskSubnets, runTaskSecurityGroups []string
+var stopTaskDryRun, stopTaskYes bool
 
 var registerTaskDefinitionCmd = &cobra.Command{Use: "task-definition", Short: "Register an ECS task definition from ECS JSON", Example: "ecsctl register task-definition -f task-definition.json", RunE: func(cmd *cobra.Command, args []string) error {
-	data, err := os.ReadFile(taskDefinitionFile)
+	data, err := config.ReadFileBounded(taskDefinitionFile, config.MaxConfigFileBytes)
 	if err != nil {
 		return err
 	}
 	var input ecs.RegisterTaskDefinitionInput
-	if err := json.Unmarshal(data, &input); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&input); err != nil {
 		return fmt.Errorf("parsing ECS task definition JSON: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return fmt.Errorf("parsing ECS task definition JSON: unexpected trailing data")
 	}
 	if input.Family == nil || len(input.ContainerDefinitions) == 0 {
 		return fmt.Errorf("task definition JSON must include family and containerDefinitions")
 	}
-	client, err := aws.NewECSClient(context.Background(), region, profile)
+	ctx := cmd.Context()
+	client, err := aws.NewECSClient(ctx, region, profile)
 	if err != nil {
 		return err
 	}
-	arn, err := client.RegisterTaskDefinition(context.Background(), &input)
+	arn, err := client.RegisterTaskDefinition(ctx, &input)
 	if err != nil {
 		return err
 	}
@@ -43,11 +51,12 @@ var registerTaskDefinitionCmd = &cobra.Command{Use: "task-definition", Short: "R
 var registerCmd = &cobra.Command{Use: "register", Short: "Register ECS definitions"}
 
 var runTaskCmd = &cobra.Command{Use: "run-task", Short: "Run one-off ECS tasks", Example: "ecsctl run-task --cluster prod --task-definition batch:4 --subnets subnet-a,subnet-b --security-groups sg-a", RunE: func(cmd *cobra.Command, args []string) error {
-	client, err := aws.NewECSClient(context.Background(), region, profile)
+	ctx := cmd.Context()
+	client, err := aws.NewECSClient(ctx, region, profile)
 	if err != nil {
 		return err
 	}
-	arns, err := client.RunTask(context.Background(), aws.RunTaskOptions{Cluster: runTaskCluster, TaskDefinition: runTaskDefinition, Count: runTaskCount, LaunchType: runTaskLaunchType, Subnets: runTaskSubnets, SecurityGroups: runTaskSecurityGroups, AssignPublicIP: runTaskPublicIP})
+	arns, err := client.RunTask(ctx, aws.RunTaskOptions{Cluster: runTaskCluster, TaskDefinition: runTaskDefinition, Count: runTaskCount, LaunchType: runTaskLaunchType, Subnets: runTaskSubnets, SecurityGroups: runTaskSecurityGroups, AssignPublicIP: runTaskPublicIP})
 	if err != nil {
 		return err
 	}
@@ -62,11 +71,21 @@ var runTaskCmd = &cobra.Command{Use: "run-task", Short: "Run one-off ECS tasks",
 }}
 
 var stopTaskCmd = &cobra.Command{Use: "stop-task", Short: "Stop an ECS task", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
-	client, err := aws.NewECSClient(context.Background(), region, profile)
+	if stopTaskDryRun {
+		fmt.Printf("[dry-run] Would stop ECS task %q in cluster %q (reason: %s).\n", stopTaskARN, stopTaskCluster, stopTaskReason)
+		return nil
+	}
+	if !stopTaskYes {
+		if err := confirmDelete(cmd, "task", stopTaskARN); err != nil {
+			return err
+		}
+	}
+	ctx := cmd.Context()
+	client, err := aws.NewECSClient(ctx, region, profile)
 	if err != nil {
 		return err
 	}
-	if err := client.StopTask(context.Background(), stopTaskCluster, stopTaskARN, stopTaskReason); err != nil {
+	if err := client.StopTask(ctx, stopTaskCluster, stopTaskARN, stopTaskReason); err != nil {
 		return err
 	}
 	fmt.Printf("Stop requested for %s\n", stopTaskARN)
@@ -91,6 +110,8 @@ func init() {
 	stopTaskCmd.Flags().StringVar(&stopTaskCluster, "cluster", "", "Cluster name (required)")
 	stopTaskCmd.Flags().StringVar(&stopTaskARN, "task", "", "Task ID or ARN (required)")
 	stopTaskCmd.Flags().StringVar(&stopTaskReason, "reason", "Stopped by ecsctl", "Reason for stopping the task")
+	stopTaskCmd.Flags().BoolVar(&stopTaskDryRun, "dry-run", false, "Show what would be stopped without calling AWS")
+	stopTaskCmd.Flags().BoolVar(&stopTaskYes, "yes", false, "Skip the confirmation prompt (required in non-interactive use)")
 	_ = stopTaskCmd.MarkFlagRequired("cluster")
 	_ = stopTaskCmd.MarkFlagRequired("task")
 	rootCmd.AddCommand(stopTaskCmd)

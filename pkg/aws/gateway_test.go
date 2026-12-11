@@ -209,17 +209,29 @@ func TestCreateService_WithGatewayConnector(t *testing.T) {
 }
 
 func TestGatewayTrustPolicy(t *testing.T) {
-	// Without account ID
-	p1 := gatewayTrustPolicy("")
-	if p1 != ecsGatewayTrustPolicy {
-		t.Errorf("expected default trust policy when account ID is empty, got %q", p1)
+	// Without account ID: must fail closed
+	if _, err := gatewayTrustPolicy(""); err == nil {
+		t.Errorf("expected error when account ID is empty, got nil")
 	}
 
 	// With account ID (confused deputy prevention)
-	p2 := gatewayTrustPolicy("123456789012")
+	p2, err := gatewayTrustPolicy("123456789012")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	expectedCondition := `"Condition":{"StringEquals":{"aws:SourceAccount":"123456789012"}}`
 	if !strings.Contains(p2, expectedCondition) {
 		t.Errorf("expected trust policy to contain %q, got %q", expectedCondition, p2)
+	}
+	if err := verifyGatewayTrustPolicy(p2, "123456789012"); err != nil {
+		t.Errorf("verifyGatewayTrustPolicy rejected valid policy: %v", err)
+	}
+	if err := verifyGatewayTrustPolicy(p2, "999999999999"); err == nil {
+		t.Errorf("verifyGatewayTrustPolicy accepted policy for wrong account")
+	}
+	unscoped := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ecs.amazonaws.com"},"Action":"sts:AssumeRole"}]}`
+	if err := verifyGatewayTrustPolicy(unscoped, "123456789012"); err == nil {
+		t.Errorf("verifyGatewayTrustPolicy accepted unscoped policy without aws:SourceAccount")
 	}
 }
 

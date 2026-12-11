@@ -81,23 +81,37 @@ func installCompletion(cmd *cobra.Command, args []string) error {
 	return err
 }
 
-func enableZshCompletion(home string) error {
-	rcPath := filepath.Join(home, ".zshrc")
-	const block = "\n# ecsctl shell completion\nfpath=(\"$HOME/.zsh/completion\" $fpath)\nautoload -Uz compinit && compinit\n"
-	data, err := os.ReadFile(rcPath)
+func appendCompletionBlock(filePath, marker, block string) error {
+	data, err := os.ReadFile(filePath)
 	if err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("read %s: %w", rcPath, err)
+		return fmt.Errorf("read %s: %w", filePath, err)
 	}
-	if strings.Contains(string(data), "# ecsctl shell completion") {
+	if strings.Contains(string(data), marker) {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(rcPath), 0o755); err != nil {
-		return fmt.Errorf("create zsh config directory: %w", err)
+	if err := os.MkdirAll(filepath.Dir(filePath), 0o755); err != nil {
+		return fmt.Errorf("create directory for %s: %w", filePath, err)
 	}
-	if err := os.WriteFile(rcPath, append(data, []byte(block)...), 0o644); err != nil {
-		return fmt.Errorf("update %s: %w", rcPath, err)
+	f, err := os.OpenFile(filePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", filePath, err)
+	}
+	_, writeErr := f.WriteString(block)
+	closeErr := f.Close()
+	if writeErr != nil {
+		return fmt.Errorf("update %s: %w", filePath, writeErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close %s: %w", filePath, closeErr)
 	}
 	return nil
+}
+
+func enableZshCompletion(home string) error {
+	rcPath := filepath.Join(home, ".zshrc")
+	const marker = "# ecsctl shell completion"
+	const block = "\n# ecsctl shell completion\nfpath=(\"$HOME/.zsh/completion\" $fpath)\nautoload -Uz compinit && compinit\n"
+	return appendCompletionBlock(rcPath, marker, block)
 }
 
 func enablePowerShellCompletion(home, completionPath string) error {
@@ -111,19 +125,7 @@ func enablePowerShellCompletion(home, completionPath string) error {
 	}
 	profile := filepath.Join(profileDir, "Microsoft.PowerShell_profile.ps1")
 	quotedPath := strings.ReplaceAll(completionPath, "'", "''")
+	const marker = "# ecsctl shell completion"
 	block := fmt.Sprintf("\n# ecsctl shell completion\n. '%s'\n", quotedPath)
-	data, err := os.ReadFile(profile)
-	if err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("read %s: %w", profile, err)
-	}
-	if strings.Contains(string(data), "# ecsctl shell completion") {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(profile), 0o755); err != nil {
-		return fmt.Errorf("create PowerShell profile directory: %w", err)
-	}
-	if err := os.WriteFile(profile, append(data, []byte(block)...), 0o644); err != nil {
-		return fmt.Errorf("update %s: %w", profile, err)
-	}
-	return nil
+	return appendCompletionBlock(profile, marker, block)
 }
