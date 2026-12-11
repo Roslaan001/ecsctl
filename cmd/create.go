@@ -30,6 +30,9 @@ var (
 	createClusterEC2               bool
 	createClusterEC2InstanceType   string
 	createClusterEC2Count          int32
+	createClusterEC2Subnets        []string
+	createClusterEC2SecurityGroups []string
+	createClusterEC2PublicIP       bool
 	createClusterTags              []string // key=value pairs
 )
 
@@ -70,12 +73,13 @@ capacity provider. Override the instance type or count with the corresponding fl
 			}
 		}
 
+		ctx := cmd.Context()
 		// --region flag on root cmd takes precedence over config file region
 		resolvedRegion := region
 		if resolvedRegion == "" {
 			resolvedRegion = cfg.Region
 		}
-		session, err := beginStateSession(context.Background())
+		session, err := beginStateSession(ctx)
 		if err != nil {
 			return fmt.Errorf("locking remote state: %w", err)
 		}
@@ -83,7 +87,7 @@ capacity provider. Override the instance type or count with the corresponding fl
 			defer closeStateSessionOnReturn(session, &runErr, "releasing remote state lock")
 		}
 
-		client, err := aws.NewECSClient(context.Background(), resolvedRegion, profile)
+		client, err := aws.NewECSClient(ctx, resolvedRegion, profile)
 		if err != nil {
 			return fmt.Errorf("creating AWS client: %w", err)
 		}
@@ -94,8 +98,8 @@ capacity provider. Override the instance type or count with the corresponding fl
 		if createClusterEC2 && (len(cfg.CapacityProviders) > 0 || len(cfg.DefaultCapacityProviderStrategy) > 0 || cmd.Flags().Changed("capacity-providers")) {
 			return fmt.Errorf("--ec2 configures its own EC2 capacity provider; remove custom capacity-provider settings")
 		}
-		if !createClusterEC2 && (cmd.Flags().Changed("ec2-instance-type") || cmd.Flags().Changed("ec2-count")) {
-			return fmt.Errorf("--ec2-instance-type and --ec2-count require --ec2")
+		if !createClusterEC2 && (cmd.Flags().Changed("ec2-instance-type") || cmd.Flags().Changed("ec2-count") || cmd.Flags().Changed("ec2-subnets") || cmd.Flags().Changed("ec2-security-groups") || cmd.Flags().Changed("ec2-public-ip")) {
+			return fmt.Errorf("--ec2-instance-type, --ec2-count, --ec2-subnets, --ec2-security-groups, and --ec2-public-ip require --ec2")
 		}
 		if createClusterEC2 && createClusterEC2Count < 1 {
 			return fmt.Errorf("--ec2-count must be at least 1")
@@ -108,9 +112,19 @@ capacity provider. Override the instance type or count with the corresponding fl
 		createStartedAt := time.Now().UTC()
 		var createErr error
 		if createClusterEC2 {
-			createErr = client.CreateEC2Cluster(context.Background(), cfg, createClusterEC2InstanceType, createClusterEC2Count)
+			ec2Opts := aws.EC2ClusterOptions{
+				InstanceType:   createClusterEC2InstanceType,
+				InstanceCount:  createClusterEC2Count,
+				Subnets:        createClusterEC2Subnets,
+				SecurityGroups: createClusterEC2SecurityGroups,
+			}
+			if cmd.Flags().Changed("ec2-public-ip") {
+				v := createClusterEC2PublicIP
+				ec2Opts.AssociatePublicIP = &v
+			}
+			createErr = client.CreateEC2ClusterWithOptions(ctx, cfg, ec2Opts)
 		} else {
-			createErr = client.CreateCluster(context.Background(), cfg)
+			createErr = client.CreateCluster(ctx, cfg)
 		}
 		if createErr != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", createErr)
@@ -216,7 +230,8 @@ var createServiceCmd = &cobra.Command{
 				}
 			}
 		}
-		session, err := beginStateSession(context.Background())
+		ctx := cmd.Context()
+		session, err := beginStateSession(ctx)
 		if err != nil {
 			return fmt.Errorf("locking remote state: %w", err)
 		}
@@ -224,13 +239,13 @@ var createServiceCmd = &cobra.Command{
 			defer closeStateSessionOnReturn(session, &runErr, "releasing remote state lock")
 		}
 
-		client, err := aws.NewECSClient(context.Background(), region, profile)
+		client, err := aws.NewECSClient(ctx, region, profile)
 		if err != nil {
 			return fmt.Errorf("creating AWS client: %w", err)
 		}
 
 		fmt.Printf("Creating service %q in cluster %q...\n", cfg.Name, cfg.Cluster)
-		if err := client.CreateService(context.Background(), cfg); err != nil {
+		if err := client.CreateService(ctx, cfg); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			return err
 		}
@@ -244,7 +259,7 @@ var createServiceCmd = &cobra.Command{
 
 		if createServiceWait {
 			fmt.Println("Waiting for service to reach steady state...")
-			if err := client.WaitForServiceStable(context.Background(), cfg.Cluster, cfg.Name); err != nil {
+			if err := client.WaitForServiceStable(ctx, cfg.Cluster, cfg.Name); err != nil {
 				fmt.Fprintf(os.Stderr, "Service unstable: %v\n", err)
 				return err
 			}
@@ -276,9 +291,12 @@ func init() {
 	createClusterCmd.Flags().StringVar(&createClusterName, "name", "", "Cluster name")
 	createClusterCmd.Flags().StringVar(&createClusterRegion, "region", "", "AWS region (e.g. eu-west-2)")
 	createClusterCmd.Flags().StringSliceVar(&createClusterCapacityProviders, "capacity-providers", nil, "Capacity providers (defaults to FARGATE; incompatible with --ec2)")
-	createClusterCmd.Flags().BoolVar(&createClusterEC2, "ec2", false, "Create an EC2-backed cluster in the default VPC")
+	createClusterCmd.Flags().BoolVar(&createClusterEC2, "ec2", false, "Create an EC2-backed cluster (defaults to default VPC unless --ec2-subnets and --ec2-security-groups are set)")
 	createClusterCmd.Flags().StringVar(&createClusterEC2InstanceType, "ec2-instance-type", "t3.small", "EC2 instance type used with --ec2")
 	createClusterCmd.Flags().Int32Var(&createClusterEC2Count, "ec2-count", 1, "Initial EC2 instance count used with --ec2")
+	createClusterCmd.Flags().StringSliceVar(&createClusterEC2Subnets, "ec2-subnets", nil, "Custom subnet IDs for EC2 instances used with --ec2 (comma-separated)")
+	createClusterCmd.Flags().StringSliceVar(&createClusterEC2SecurityGroups, "ec2-security-groups", nil, "Custom security group IDs for EC2 instances used with --ec2 (comma-separated)")
+	createClusterCmd.Flags().BoolVar(&createClusterEC2PublicIP, "ec2-public-ip", false, "Assign public IPv4 addresses to EC2 instances when using custom --ec2-subnets")
 	createClusterCmd.Flags().StringArrayVar(&createClusterTags, "tags", nil, "Tags as key=value pairs (repeatable: --tags env=prod --tags team=platform)")
 
 	// create service flags
@@ -291,7 +309,7 @@ func init() {
 	createServiceCmd.Flags().Int32Var(&createServiceDesiredCount, "desired-count", 1, "Desired task count")
 	createServiceCmd.Flags().StringSliceVar(&createServiceSubnets, "subnets", nil, "Subnet IDs (comma-separated)")
 	createServiceCmd.Flags().StringSliceVar(&createServiceSecurityGroups, "security-groups", nil, "Security group IDs (comma-separated)")
-	createServiceCmd.Flags().StringVar(&createServicePublicIP, "assign-public-ip", "ENABLED", "Assign public IP: ENABLED or DISABLED")
+	createServiceCmd.Flags().StringVar(&createServicePublicIP, "assign-public-ip", "DISABLED", "Assign public IP: ENABLED or DISABLED")
 	createServiceCmd.Flags().StringArrayVar(&createServiceTags, "tags", nil, "Tags as key=value pairs (repeatable)")
 	createServiceCmd.Flags().BoolVar(&createServiceWait, "wait", false, "Wait for the service to reach steady state")
 	createServiceCmd.Flags().StringVar(&createServiceGatewayPort, "gateway-port", "", "Named container port to route ECS Gateway ingress traffic to")

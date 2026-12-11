@@ -1,12 +1,94 @@
 package config
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"regexp"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 )
+
+// MaxConfigFileBytes caps local YAML/JSON config reads to prevent OOM on malformed files.
+const MaxConfigFileBytes = 10 * 1024 * 1024 // 10 MiB
+
+var validClusterNameRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,255}$`)
+
+// ValidateClusterName checks that an ECS cluster name contains only characters
+// permitted by Amazon ECS (letters, numbers, hyphens, underscores, 1-255 chars).
+func ValidateClusterName(name string) error {
+	if !validClusterNameRe.MatchString(name) {
+		return fmt.Errorf("invalid cluster name %q: must be 1-255 characters matching [a-zA-Z0-9_-]", name)
+	}
+	return nil
+}
+
+// ReadFileBounded reads up to maxBytes from path, returning an error if the file exceeds the limit.
+func ReadFileBounded(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file %q exceeds maximum allowed size of %d bytes", path, maxBytes)
+	}
+	return data, nil
+}
+
+func unmarshalYAMLStrict(data []byte, out any) error {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(out); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	return nil
+}
+
+var secretKeyPatterns = []string{
+	"PASSWORD",
+	"PASSWD",
+	"SECRET",
+	"TOKEN",
+	"API_KEY",
+	"APIKEY",
+	"PRIVATE_KEY",
+	"ACCESS_KEY",
+	"CREDENTIAL",
+	"AUTH_KEY",
+}
+
+// DetectSuspiciousEnvKeys returns environment variable keys that appear to hold
+// plaintext secrets rather than references to Secrets Manager / SSM Parameter Store.
+func DetectSuspiciousEnvKeys(env map[string]string) []string {
+	var flagged []string
+	for k := range env {
+		upper := strings.ToUpper(k)
+		for _, pat := range secretKeyPatterns {
+			if strings.Contains(upper, pat) {
+				flagged = append(flagged, k)
+				break
+			}
+		}
+	}
+	return flagged
+}
+
+func warnPlaintextSecrets(env map[string]string, source string) {
+	flagged := DetectSuspiciousEnvKeys(env)
+	if len(flagged) == 0 {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "Warning: %s defines potentially sensitive plaintext environment key(s) (%s). Prefer 'secrets' with AWS Secrets Manager or SSM Parameter Store ARNs; plaintext environment variables are also stored in remote state.\n", source, strings.Join(flagged, ", "))
+}
 
 // ClusterConfig represents the YAML config for creating an ECS cluster.
 //
@@ -221,7 +303,7 @@ func (cfg ServiceConfig) MarshalYAML() (any, error) {
 // DetectResourceType reads a YAML file and returns "cluster", "service",
 // "express-service", or "gateway" based on which fields are present.
 func DetectResourceType(path string) (string, error) {
-	data, err := os.ReadFile(path)
+	data, err := ReadFileBounded(path, MaxConfigFileBytes)
 	if err != nil {
 		return "", fmt.Errorf("reading file %q: %w", path, err)
 	}
@@ -260,18 +342,21 @@ func DetectResourceType(path string) (string, error) {
 
 // LoadClusterConfig reads and parses a cluster YAML config file.
 func LoadClusterConfig(path string) (*ClusterConfig, error) {
-	data, err := os.ReadFile(path)
+	data, err := ReadFileBounded(path, MaxConfigFileBytes)
 	if err != nil {
 		return nil, fmt.Errorf("reading config file %q: %w", path, err)
 	}
 
 	var cfg ClusterConfig
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
+	if err := unmarshalYAMLStrict(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parsing config file %q: %w", path, err)
 	}
 
 	if cfg.Name == "" {
 		return nil, fmt.Errorf("config file %q: 'name' is required", path)
+	}
+	if err := ValidateClusterName(cfg.Name); err != nil {
+		return nil, fmt.Errorf("config file %q: %w", path, err)
 	}
 
 	return &cfg, nil
@@ -279,7 +364,7 @@ func LoadClusterConfig(path string) (*ClusterConfig, error) {
 
 // LoadServiceConfig reads and parses a service YAML config file.
 func LoadServiceConfig(path string) (*ServiceConfig, error) {
-	data, err := os.ReadFile(path)
+	data, err := ReadFileBounded(path, MaxConfigFileBytes)
 	if err != nil {
 		return nil, fmt.Errorf("reading config file %q: %w", path, err)
 	}
@@ -294,7 +379,7 @@ func LoadServiceConfig(path string) (*ServiceConfig, error) {
 // zero-valued fields were explicitly present in the YAML.
 func DecodeServiceConfig(data []byte) (*ServiceConfig, error) {
 	var cfg ServiceConfig
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
+	if err := unmarshalYAMLStrict(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parsing service config: %w", err)
 	}
 	var fields map[string]yaml.Node
@@ -314,6 +399,9 @@ func DecodeServiceConfig(data []byte) (*ServiceConfig, error) {
 	if cfg.TaskDefinition == "" {
 		return nil, fmt.Errorf("service config: 'taskDefinition' is required")
 	}
+	if cfg.LaunchType != "" && cfg.LaunchType != "FARGATE" && cfg.LaunchType != "EC2" && cfg.LaunchType != "EXTERNAL" {
+		return nil, fmt.Errorf("service config: launchType must be FARGATE, EC2, or EXTERNAL")
+	}
 	if cfg.SchedulingStrategy == "" {
 		cfg.SchedulingStrategy = "REPLICA"
 	}
@@ -325,6 +413,24 @@ func DecodeServiceConfig(data []byte) (*ServiceConfig, error) {
 	}
 	if cfg.SchedulingStrategy == "DAEMON" && cfg.AutoScaling != nil {
 		return nil, fmt.Errorf("service config: autoScaling cannot be configured for DAEMON services")
+	}
+	if cfg.NetworkConfig != nil {
+		if cfg.NetworkConfig.AssignPublicIP != "" && cfg.NetworkConfig.AssignPublicIP != "ENABLED" && cfg.NetworkConfig.AssignPublicIP != "DISABLED" {
+			return nil, fmt.Errorf("service config: network.assignPublicIp must be ENABLED or DISABLED")
+		}
+	}
+	if cfg.PropagateTags != "" && cfg.PropagateTags != "TASK_DEFINITION" && cfg.PropagateTags != "SERVICE" && cfg.PropagateTags != "NONE" {
+		return nil, fmt.Errorf("service config: propagateTags must be TASK_DEFINITION, SERVICE, or NONE")
+	}
+	if cfg.DeploymentController != nil && cfg.DeploymentController.Type != "" &&
+		cfg.DeploymentController.Type != "ECS" && cfg.DeploymentController.Type != "CODE_DEPLOY" && cfg.DeploymentController.Type != "EXTERNAL" {
+		return nil, fmt.Errorf("service config: deploymentController.type must be ECS, CODE_DEPLOY, or EXTERNAL")
+	}
+	if cfg.GatewayConnector != nil && cfg.GatewayConnector.HealthCheck != nil {
+		proto := cfg.GatewayConnector.HealthCheck.Protocol
+		if proto != "" && proto != "HTTP" && proto != "HTTPS" {
+			return nil, fmt.Errorf("service config: gatewayConnector.healthCheck.protocol must be HTTP or HTTPS")
+		}
 	}
 	if cfg.AutoScaling != nil {
 		if cfg.AutoScaling.MinCapacity < 0 || cfg.AutoScaling.MaxCapacity <= 0 || cfg.AutoScaling.MinCapacity > cfg.AutoScaling.MaxCapacity {
@@ -344,12 +450,12 @@ func DecodeServiceConfig(data []byte) (*ServiceConfig, error) {
 
 // LoadExpressServiceConfig reads the configuration for an ECS Express Mode service.
 func LoadExpressServiceConfig(path string) (*ExpressServiceConfig, error) {
-	data, err := os.ReadFile(path)
+	data, err := ReadFileBounded(path, MaxConfigFileBytes)
 	if err != nil {
 		return nil, fmt.Errorf("reading config file %q: %w", path, err)
 	}
 	var cfg ExpressServiceConfig
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
+	if err := unmarshalYAMLStrict(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parsing config file %q: %w", path, err)
 	}
 	if cfg.ServiceName == "" {
@@ -385,6 +491,7 @@ func LoadExpressServiceConfig(path string) (*ExpressServiceConfig, error) {
 	if cfg.ScalingMetric != "" && cfg.ScalingMetric != "AVERAGE_CPU" && cfg.ScalingMetric != "AVERAGE_MEMORY" && cfg.ScalingMetric != "REQUEST_COUNT_PER_TARGET" {
 		return nil, fmt.Errorf("config file %q: scalingMetric must be AVERAGE_CPU, AVERAGE_MEMORY, or REQUEST_COUNT_PER_TARGET", path)
 	}
+	warnPlaintextSecrets(cfg.Environment, fmt.Sprintf("express service config %q", path))
 	return &cfg, nil
 }
 
@@ -406,6 +513,7 @@ type GatewayConnectorHealthCheckConfig struct {
 
 // GatewayConfig represents the configuration for an Amazon ECS Gateway.
 type GatewayConfig struct {
+	Kind                  string                      `yaml:"kind,omitempty"`
 	Name                  string                      `yaml:"name"`
 	InfrastructureRoleARN string                      `yaml:"infrastructureRoleArn"`
 	DeletionProtection    *bool                       `yaml:"deletionProtection"`
@@ -443,16 +551,33 @@ type GatewayAccessLogsConfig struct {
 
 // LoadGatewayConfig reads and parses a gateway YAML config file.
 func LoadGatewayConfig(path string) (*GatewayConfig, error) {
-	data, err := os.ReadFile(path)
+	data, err := ReadFileBounded(path, MaxConfigFileBytes)
 	if err != nil {
 		return nil, fmt.Errorf("reading config file %q: %w", path, err)
 	}
 	var cfg GatewayConfig
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
+	if err := unmarshalYAMLStrict(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parsing config file %q: %w", path, err)
 	}
 	if cfg.Name == "" {
 		return nil, fmt.Errorf("config file %q: 'name' is required", path)
+	}
+	if cfg.Configuration != nil && cfg.Configuration.HostSharedAlb != nil {
+		alb := cfg.Configuration.HostSharedAlb
+		if alb.Scheme != "" && alb.Scheme != "internet-facing" && alb.Scheme != "internal" {
+			return nil, fmt.Errorf("config file %q: configuration.hostSharedAlb.scheme must be 'internet-facing' or 'internal'", path)
+		}
+		if alb.MaxAlbCount < 0 {
+			return nil, fmt.Errorf("config file %q: configuration.hostSharedAlb.maxAlbCount cannot be negative", path)
+		}
+		if alb.Network != nil {
+			if alb.Network.IPAddressType != "" && alb.Network.IPAddressType != "ipv4" && alb.Network.IPAddressType != "dualstack" {
+				return nil, fmt.Errorf("config file %q: configuration.hostSharedAlb.network.ipAddressType must be 'ipv4' or 'dualstack'", path)
+			}
+		}
+		if alb.AccessLogs != nil && alb.AccessLogs.S3Prefix != "" && alb.AccessLogs.S3BucketName == "" {
+			return nil, fmt.Errorf("config file %q: configuration.hostSharedAlb.accessLogs.s3BucketName is required when s3Prefix is set", path)
+		}
 	}
 	return &cfg, nil
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,6 +24,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
+	"github.com/aws/smithy-go/logging"
 	ecscfg "github.com/roslaan001/ecsctl/pkg/config"
 	"github.com/roslaan001/ecsctl/pkg/state"
 	"gopkg.in/yaml.v3"
@@ -83,6 +85,23 @@ type ssmIface interface {
 	StartSession(ctx context.Context, params *ssm.StartSessionInput, optFns ...func(*ssm.Options)) (*ssm.StartSessionOutput, error)
 }
 
+type iamIface interface {
+	GetRole(ctx context.Context, params *iam.GetRoleInput, optFns ...func(*iam.Options)) (*iam.GetRoleOutput, error)
+	CreateRole(ctx context.Context, params *iam.CreateRoleInput, optFns ...func(*iam.Options)) (*iam.CreateRoleOutput, error)
+	DeleteRole(ctx context.Context, params *iam.DeleteRoleInput, optFns ...func(*iam.Options)) (*iam.DeleteRoleOutput, error)
+	AttachRolePolicy(ctx context.Context, params *iam.AttachRolePolicyInput, optFns ...func(*iam.Options)) (*iam.AttachRolePolicyOutput, error)
+	DetachRolePolicy(ctx context.Context, params *iam.DetachRolePolicyInput, optFns ...func(*iam.Options)) (*iam.DetachRolePolicyOutput, error)
+	CreateInstanceProfile(ctx context.Context, params *iam.CreateInstanceProfileInput, optFns ...func(*iam.Options)) (*iam.CreateInstanceProfileOutput, error)
+	DeleteInstanceProfile(ctx context.Context, params *iam.DeleteInstanceProfileInput, optFns ...func(*iam.Options)) (*iam.DeleteInstanceProfileOutput, error)
+	GetInstanceProfile(ctx context.Context, params *iam.GetInstanceProfileInput, optFns ...func(*iam.Options)) (*iam.GetInstanceProfileOutput, error)
+	AddRoleToInstanceProfile(ctx context.Context, params *iam.AddRoleToInstanceProfileInput, optFns ...func(*iam.Options)) (*iam.AddRoleToInstanceProfileOutput, error)
+	RemoveRoleFromInstanceProfile(ctx context.Context, params *iam.RemoveRoleFromInstanceProfileInput, optFns ...func(*iam.Options)) (*iam.RemoveRoleFromInstanceProfileOutput, error)
+}
+
+type stsIface interface {
+	GetCallerIdentity(ctx context.Context, params *sts.GetCallerIdentityInput, optFns ...func(*sts.Options)) (*sts.GetCallerIdentityOutput, error)
+}
+
 // Client wraps the AWS ECS and CloudWatch Logs SDK clients.
 type Client struct {
 	ecs         ecsIface
@@ -90,9 +109,9 @@ type Client struct {
 	autoscaling applicationAutoScalingIface
 	ec2         *ec2.Client
 	awsScaling  *autoscaling.Client
-	iam         *iam.Client
+	iam         iamIface
 	ssm         ssmIface
-	sts         *sts.Client
+	sts         stsIface
 	region      string
 }
 
@@ -177,6 +196,35 @@ func WithDebug(enabled bool) ClientOption {
 	}
 }
 
+var (
+	// Matches sensitive JSON string values in AWS SDK debug logs (e.g. SSM TokenValue, StreamUrl, credentials).
+	debugRedactJSONRe = regexp.MustCompile(`(?i)("(?:tokenValue|streamUrl|secretAccessKey|sessionToken|accessKeyId|password|secret|token)"\s*:\s*)"(?:\\.|[^"\\])*"`)
+	// Matches sensitive HTTP headers in AWS SDK debug logs.
+	debugRedactHeaderRe = regexp.MustCompile(`(?im)^((?:authorization|x-amz-security-token)\s*:\s*).*$`)
+	// Matches ANSI / VT100 escape sequences (CSI, OSC, and single-char escapes) and raw C0 control chars (except \t).
+	ansiEscapeRe = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])|[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f]`)
+)
+
+// redactDebugLog scrubs sensitive tokens and credentials from AWS SDK wire logs.
+func redactDebugLog(msg string) string {
+	msg = debugRedactJSONRe.ReplaceAllString(msg, `${1}"[REDACTED]"`)
+	msg = debugRedactHeaderRe.ReplaceAllString(msg, `${1}[REDACTED]`)
+	return msg
+}
+
+// sanitizeLogMessage strips ANSI/VT escape sequences and unsafe control characters
+// from untrusted container log lines before printing to a terminal.
+func sanitizeLogMessage(msg string) string {
+	return ansiEscapeRe.ReplaceAllString(msg, "")
+}
+
+type redactingLogger struct{}
+
+func (redactingLogger) Logf(classification logging.Classification, format string, v ...interface{}) {
+	rendered := fmt.Sprintf(format, v...)
+	fmt.Fprintf(os.Stderr, "%s %s\n", classification, redactDebugLog(rendered))
+}
+
 // NewECSClient creates a new AWS client using the given region and profile.
 // If region or profile are empty, the SDK falls back to env vars / shared config.
 func NewECSClient(ctx context.Context, region, profile string, optFns ...ClientOption) (*Client, error) {
@@ -199,7 +247,11 @@ func NewECSClient(ctx context.Context, region, profile string, optFns ...ClientO
 		isDebug = *clientOpts.debug
 	}
 	if isDebug {
-		opts = append(opts, config.WithClientLogMode(aws.LogRequestWithBody|aws.LogResponseWithBody|aws.LogRetries))
+		fmt.Fprintln(os.Stderr, "Warning: debug wire logging is enabled; sensitive tokens are redacted where recognized, but review output before sharing.")
+		opts = append(opts,
+			config.WithClientLogMode(aws.LogRequestWithBody|aws.LogResponseWithBody|aws.LogRetries),
+			config.WithLogger(redactingLogger{}),
+		)
 	}
 
 	cfg, err := config.LoadDefaultConfig(ctx, opts...)
@@ -451,38 +503,69 @@ func capacityProviderStrategiesEqual(left, right []types.CapacityProviderStrateg
 // Returns an error if the cluster has active services unless force is true,
 // in which case all services are drained and deleted first.
 func (c *Client) DeleteCluster(ctx context.Context, clusterName string, force bool) error {
-	// Check for active services
-	listOut, err := c.ecs.ListServices(ctx, &ecs.ListServicesInput{
-		Cluster: aws.String(clusterName),
-	})
-	if err != nil {
-		return fmt.Errorf("listing services in cluster: %w", err)
+	// Paginate ListServices so clusters with >10 services are handled completely.
+	var serviceARNs []string
+	var nextToken *string
+	for {
+		listOut, err := c.ecs.ListServices(ctx, &ecs.ListServicesInput{
+			Cluster:   aws.String(clusterName),
+			NextToken: nextToken,
+		})
+		if err != nil {
+			return fmt.Errorf("listing services in cluster: %w", err)
+		}
+		serviceARNs = append(serviceARNs, listOut.ServiceArns...)
+		if listOut.NextToken == nil {
+			break
+		}
+		nextToken = listOut.NextToken
 	}
 
-	if len(listOut.ServiceArns) > 0 {
+	if len(serviceARNs) > 0 {
+		// DescribeServices accepts at most 10 services per request.
+		describeAll := func() ([]types.Service, error) {
+			var all []types.Service
+			for start := 0; start < len(serviceARNs); start += 10 {
+				end := start + 10
+				if end > len(serviceARNs) {
+					end = len(serviceARNs)
+				}
+				descOut, err := c.ecs.DescribeServices(ctx, &ecs.DescribeServicesInput{
+					Cluster:  aws.String(clusterName),
+					Services: serviceARNs[start:end],
+				})
+				if err != nil {
+					return nil, err
+				}
+				if descOut != nil {
+					all = append(all, descOut.Services...)
+				}
+			}
+			return all, nil
+		}
+
 		if !force {
-			// Describe services to show names
-			descOut, _ := c.ecs.DescribeServices(ctx, &ecs.DescribeServicesInput{
-				Cluster:  aws.String(clusterName),
-				Services: listOut.ServiceArns,
-			})
-			fmt.Printf("✗ Cluster %q has %d active service(s):\n", clusterName, len(listOut.ServiceArns))
-			for _, svc := range descOut.Services {
-				fmt.Printf("  - %s (%d running tasks)\n", aws.ToString(svc.ServiceName), svc.RunningCount)
+			services, descErr := describeAll()
+			fmt.Printf("✗ Cluster %q has %d active service(s):\n", clusterName, len(serviceARNs))
+			if descErr != nil || len(services) == 0 {
+				for _, arn := range serviceARNs {
+					fmt.Printf("  - %s\n", arn)
+				}
+			} else {
+				for _, svc := range services {
+					fmt.Printf("  - %s (%d running tasks)\n", aws.ToString(svc.ServiceName), svc.RunningCount)
+				}
 			}
 			return fmt.Errorf("refusing to delete cluster with active services — delete them first or use --force to delete all services automatically")
 		}
 
 		// --force: drain and delete all services first
-		fmt.Printf("Draining and deleting %d service(s) in cluster %q...\n", len(listOut.ServiceArns), clusterName)
-		descOut, err := c.ecs.DescribeServices(ctx, &ecs.DescribeServicesInput{
-			Cluster:  aws.String(clusterName),
-			Services: listOut.ServiceArns,
-		})
+		fmt.Printf("Draining and deleting %d service(s) in cluster %q...\n", len(serviceARNs), clusterName)
+		services, err := describeAll()
 		if err != nil {
 			return fmt.Errorf("describing services: %w", err)
 		}
-		for _, svc := range descOut.Services {
+		for _, svc := range services {
 			svcName := aws.ToString(svc.ServiceName)
 			fmt.Printf("  Deleting service %q...\n", svcName)
 			if err := c.DeleteService(ctx, clusterName, svcName); err != nil {
@@ -494,7 +577,7 @@ func (c *Client) DeleteCluster(ctx context.Context, clusterName string, force bo
 		return err
 	}
 
-	_, err = c.ecs.DeleteCluster(ctx, &ecs.DeleteClusterInput{
+	_, err := c.ecs.DeleteCluster(ctx, &ecs.DeleteClusterInput{
 		Cluster: aws.String(clusterName),
 	})
 	return err
@@ -1025,18 +1108,31 @@ func (c *Client) FetchLogs(ctx context.Context, opts LogsOptions, tail int) erro
 	streamPrefix := container.LogConfiguration.Options["awslogs-stream-prefix"]
 	containerName := aws.ToString(container.Name)
 
-	// Find a running task to get the task ID for the stream name
-	listOut, err := c.ecs.ListTasks(ctx, &ecs.ListTasksInput{
-		Cluster:     aws.String(opts.Cluster),
-		ServiceName: aws.String(opts.Service),
-	})
-	if err != nil || len(listOut.TaskArns) == 0 {
+	// Paginate ListTasks to get all running tasks for the service
+	var taskARNs []string
+	var taskNextToken *string
+	for {
+		listOut, err := c.ecs.ListTasks(ctx, &ecs.ListTasksInput{
+			Cluster:     aws.String(opts.Cluster),
+			ServiceName: aws.String(opts.Service),
+			NextToken:   taskNextToken,
+		})
+		if err != nil {
+			return fmt.Errorf("listing running tasks for service %q: %w", opts.Service, err)
+		}
+		taskARNs = append(taskARNs, listOut.TaskArns...)
+		if listOut.NextToken == nil {
+			break
+		}
+		taskNextToken = listOut.NextToken
+	}
+	if len(taskARNs) == 0 {
 		return fmt.Errorf("no running tasks found for service %q", opts.Service)
 	}
 	// ECS awslogs streams are named <prefix>/<container>/<task-id>. Read every
 	// task in the service so a scaled service does not silently hide logs.
-	logStreams := make([]string, 0, len(listOut.TaskArns))
-	for _, taskARN := range listOut.TaskArns {
+	logStreams := make([]string, 0, len(taskARNs))
+	for _, taskARN := range taskARNs {
 		taskID := taskARN
 		if parts := strings.Split(taskARN, "/"); len(parts) > 1 {
 			taskID = parts[len(parts)-1]
@@ -1057,7 +1153,7 @@ func (c *Client) FetchLogs(ctx context.Context, opts LogsOptions, tail int) erro
 				return fmt.Errorf("fetching logs from %s: %w", stream, err)
 			}
 			for _, event := range out.Events {
-				fmt.Printf("%s %s\n", time.UnixMilli(aws.ToInt64(event.Timestamp)).Format(time.RFC3339), aws.ToString(event.Message))
+				fmt.Printf("%s %s\n", time.UnixMilli(aws.ToInt64(event.Timestamp)).Format(time.RFC3339), sanitizeLogMessage(aws.ToString(event.Message)))
 			}
 		}
 		return nil
@@ -1087,7 +1183,7 @@ func (c *Client) FetchLogs(ctx context.Context, opts LogsOptions, tail int) erro
 					continue
 				}
 				for _, event := range out.Events {
-					fmt.Printf("%s %s\n", time.UnixMilli(aws.ToInt64(event.Timestamp)).Format(time.RFC3339), aws.ToString(event.Message))
+					fmt.Printf("%s %s\n", time.UnixMilli(aws.ToInt64(event.Timestamp)).Format(time.RFC3339), sanitizeLogMessage(aws.ToString(event.Message)))
 				}
 				if out.NextForwardToken != nil && (nextTokens[stream] == nil || *out.NextForwardToken != *nextTokens[stream]) {
 					nextTokens[stream] = out.NextForwardToken
@@ -1157,18 +1253,24 @@ func (c *Client) ListClusters(ctx context.Context, options ListOptions, wide boo
 			return fmt.Errorf("listing clusters: %w", err)
 		}
 		if len(listOut.ClusterArns) > 0 {
-			descOut, err := c.ecs.DescribeClusters(ctx, &ecs.DescribeClustersInput{Clusters: listOut.ClusterArns})
-			if err != nil {
-				return fmt.Errorf("describing clusters: %w", err)
-			}
-			for _, cl := range descOut.Clusters {
-				arn := aws.ToString(cl.ClusterArn)
-				metadata := options.Metadata[arn]
-				var trackedAt any
-				if !metadata.CreatedAt.IsZero() {
-					trackedAt = metadata.CreatedAt
+			for start := 0; start < len(listOut.ClusterArns); start += 100 {
+				end := start + 100
+				if end > len(listOut.ClusterArns) {
+					end = len(listOut.ClusterArns)
 				}
-				rows = append(rows, map[string]any{"name": aws.ToString(cl.ClusterName), "status": aws.ToString(cl.Status), "services": cl.ActiveServicesCount, "running": cl.RunningTasksCount, "pending": cl.PendingTasksCount, "capacityProviders": strings.Join(cl.CapacityProviders, ","), "region": c.region, "createdBy": metadata.CreatedBy, "trackedAt": trackedAt, "arn": arn})
+				descOut, err := c.ecs.DescribeClusters(ctx, &ecs.DescribeClustersInput{Clusters: listOut.ClusterArns[start:end]})
+				if err != nil {
+					return fmt.Errorf("describing clusters: %w", err)
+				}
+				for _, cl := range descOut.Clusters {
+					arn := aws.ToString(cl.ClusterArn)
+					metadata := options.Metadata[arn]
+					var trackedAt any
+					if !metadata.CreatedAt.IsZero() {
+						trackedAt = metadata.CreatedAt
+					}
+					rows = append(rows, map[string]any{"name": aws.ToString(cl.ClusterName), "status": aws.ToString(cl.Status), "services": cl.ActiveServicesCount, "running": cl.RunningTasksCount, "pending": cl.PendingTasksCount, "capacityProviders": strings.Join(cl.CapacityProviders, ","), "region": c.region, "createdBy": metadata.CreatedBy, "trackedAt": trackedAt, "arn": arn})
+				}
 			}
 		}
 		if listOut.NextToken == nil {
@@ -1748,29 +1850,35 @@ func (c *Client) PrintTasks(ctx context.Context, clusterName, serviceName string
 			return fmt.Errorf("listing tasks: %w", err)
 		}
 		if len(listOut.TaskArns) > 0 {
-			descOut, err := c.ecs.DescribeTasks(ctx, &ecs.DescribeTasksInput{Cluster: aws.String(clusterName), Tasks: listOut.TaskArns})
-			if err != nil {
-				return fmt.Errorf("describing tasks: %w", err)
-			}
-			for _, task := range descOut.Tasks {
-				taskARN := aws.ToString(task.TaskArn)
-				taskID := taskARN
-				if parts := strings.Split(taskID, "/"); len(parts) > 1 {
-					taskID = parts[len(parts)-1]
+			for start := 0; start < len(listOut.TaskArns); start += 100 {
+				end := start + 100
+				if end > len(listOut.TaskArns) {
+					end = len(listOut.TaskArns)
 				}
-				service := "-"
-				if group := aws.ToString(task.Group); strings.HasPrefix(group, "service:") {
-					service = strings.TrimPrefix(group, "service:")
+				descOut, err := c.ecs.DescribeTasks(ctx, &ecs.DescribeTasksInput{Cluster: aws.String(clusterName), Tasks: listOut.TaskArns[start:end]})
+				if err != nil {
+					return fmt.Errorf("describing tasks: %w", err)
 				}
-				tdARN := aws.ToString(task.TaskDefinitionArn)
-				var startedAt, createdAt any
-				if task.StartedAt != nil {
-					startedAt = *task.StartedAt
+				for _, task := range descOut.Tasks {
+					taskARN := aws.ToString(task.TaskArn)
+					taskID := taskARN
+					if parts := strings.Split(taskID, "/"); len(parts) > 1 {
+						taskID = parts[len(parts)-1]
+					}
+					service := "-"
+					if group := aws.ToString(task.Group); strings.HasPrefix(group, "service:") {
+						service = strings.TrimPrefix(group, "service:")
+					}
+					tdARN := aws.ToString(task.TaskDefinitionArn)
+					var startedAt, createdAt any
+					if task.StartedAt != nil {
+						startedAt = *task.StartedAt
+					}
+					if task.CreatedAt != nil {
+						createdAt = *task.CreatedAt
+					}
+					rows = append(rows, map[string]any{"name": taskID, "status": aws.ToString(task.LastStatus), "desiredStatus": aws.ToString(task.DesiredStatus), "health": string(task.HealthStatus), "service": service, "launchType": string(task.LaunchType), "cpu": aws.ToString(task.Cpu), "memory": aws.ToString(task.Memory), "createdAt": createdAt, "startedAt": startedAt, "taskDefinition": shortTaskDefinitionARN(tdARN), "arn": taskARN, "taskDefinitionArn": tdARN})
 				}
-				if task.CreatedAt != nil {
-					createdAt = *task.CreatedAt
-				}
-				rows = append(rows, map[string]any{"name": taskID, "status": aws.ToString(task.LastStatus), "desiredStatus": aws.ToString(task.DesiredStatus), "health": string(task.HealthStatus), "service": service, "launchType": string(task.LaunchType), "cpu": aws.ToString(task.Cpu), "memory": aws.ToString(task.Memory), "createdAt": createdAt, "startedAt": startedAt, "taskDefinition": shortTaskDefinitionARN(tdARN), "arn": taskARN, "taskDefinitionArn": tdARN})
 			}
 		}
 		if listOut.NextToken == nil {

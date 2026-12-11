@@ -369,3 +369,44 @@ func TestDetectResourceType(t *testing.T) {
 		}
 	})
 }
+
+func TestStrictDecodingRejectsUnknownFields(t *testing.T) {
+	if _, err := LoadClusterConfig(writeTemp(t, "name: prod\nunknownField: 123\n")); err == nil {
+		t.Errorf("expected LoadClusterConfig to reject unknown field")
+	}
+	if _, err := LoadServiceConfig(writeTemp(t, "name: api\ncluster: prod\ntaskDefinition: api:1\nenableExecCommand: true\n")); err == nil {
+		t.Errorf("expected LoadServiceConfig to reject misspelled security field")
+	}
+	if _, err := LoadGatewayConfig(writeTemp(t, "name: gw\ndeletionProtecton: true\n")); err == nil {
+		t.Errorf("expected LoadGatewayConfig to reject misspelled security field")
+	}
+	if _, err := LoadExpressServiceConfig(writeTemp(t, "serviceName: api\ninfrastructureRoleArn: role\nimage: nginx\nunknownOpt: true\n")); err == nil {
+		t.Errorf("expected LoadExpressServiceConfig to reject unknown field")
+	}
+}
+
+func TestConfigEnumAndNameValidation(t *testing.T) {
+	if _, err := LoadClusterConfig(writeTemp(t, "name: bad$(whoami)\n")); err == nil {
+		t.Errorf("expected LoadClusterConfig to reject invalid cluster name")
+	}
+	if _, err := LoadServiceConfig(writeTemp(t, "name: api\ncluster: prod\ntaskDefinition: api:1\nnetwork:\n  assignPublicIp: MAYBE\n")); err == nil {
+		t.Errorf("expected LoadServiceConfig to reject invalid assignPublicIp")
+	}
+	if _, err := LoadGatewayConfig(writeTemp(t, "name: gw\nconfiguration:\n  hostSharedAlb:\n    scheme: public\n")); err == nil {
+		t.Errorf("expected LoadGatewayConfig to reject invalid scheme")
+	}
+	if _, err := LoadGatewayConfig(writeTemp(t, "name: gw\nconfiguration:\n  hostSharedAlb:\n    network:\n      ipAddressType: ipv6\n")); err == nil {
+		t.Errorf("expected LoadGatewayConfig to reject invalid ipAddressType")
+	}
+}
+
+func TestDetectSuspiciousEnvKeys(t *testing.T) {
+	flagged := DetectSuspiciousEnvKeys(map[string]string{
+		"LOG_LEVEL":   "info",
+		"DB_PASSWORD": "secret",
+		"API_KEY":     "123",
+	})
+	if len(flagged) != 2 {
+		t.Errorf("expected 2 flagged keys, got %v", flagged)
+	}
+}

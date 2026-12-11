@@ -4,13 +4,17 @@ package localconfig
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
 	"gopkg.in/yaml.v3"
 )
 
-const configFileName = ".ecsctl/config.yaml"
+const (
+	configFileName     = ".ecsctl/config.yaml"
+	maxLocalConfigSize = 1 * 1024 * 1024 // 1 MiB
+)
 
 // Context holds the remote state configuration for one named context.
 type Context struct {
@@ -43,12 +47,21 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if os.IsNotExist(err) {
 		return &Config{Contexts: map[string]Context{}}, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("reading config %s: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxLocalConfigSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("reading config %s: %w", path, err)
+	}
+	if int64(len(data)) > maxLocalConfigSize {
+		return nil, fmt.Errorf("config %s exceeds maximum allowed size of %d bytes", path, maxLocalConfigSize)
 	}
 
 	var cfg Config

@@ -2,7 +2,9 @@ package aws
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -18,23 +20,185 @@ import (
 const (
 	defaultGatewayRoleName = "ecsInfrastructureRoleForGateways"
 	ecsGatewayPolicy       = "arn:aws:iam::aws:policy/AmazonECSInfrastructureRoleForGatewayHostSharedALB"
-	ecsGatewayTrustPolicy  = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ecs.amazonaws.com"},"Action":"sts:AssumeRole"}]}`
 )
 
+type iamTrustPolicyDocument struct {
+	Version   string                    `json:"Version"`
+	Statement []iamTrustPolicyStatement `json:"Statement"`
+}
+
+type iamTrustPolicyStatement struct {
+	Effect    string                    `json:"Effect"`
+	Principal map[string]any            `json:"Principal"`
+	Action    any                       `json:"Action"`
+	Condition map[string]map[string]any `json:"Condition,omitempty"`
+}
+
 // gatewayTrustPolicy generates an IAM assume role trust policy for the ECS Gateway
-// infrastructure role. When an account ID is available, it adds the aws:SourceAccount
-// condition to prevent the confused deputy problem per AWS security best practices.
-func gatewayTrustPolicy(accountID string) string {
-	if accountID == "" {
-		return ecsGatewayTrustPolicy
+// infrastructure role using json.Marshal. It requires a non-empty accountID and
+// always attaches the aws:SourceAccount condition to prevent confused deputy attacks.
+func gatewayTrustPolicy(accountID string) (string, error) {
+	if strings.TrimSpace(accountID) == "" {
+		return "", fmt.Errorf("AWS account ID is required to construct a scoped gateway trust policy")
 	}
-	return fmt.Sprintf(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ecs.amazonaws.com"},"Action":"sts:AssumeRole","Condition":{"StringEquals":{"aws:SourceAccount":"%s"}}}]}`, accountID)
+	doc := iamTrustPolicyDocument{
+		Version: "2012-10-17",
+		Statement: []iamTrustPolicyStatement{
+			{
+				Effect: "Allow",
+				Principal: map[string]any{
+					"Service": "ecs.amazonaws.com",
+				},
+				Action: "sts:AssumeRole",
+				Condition: map[string]map[string]any{
+					"StringEquals": {
+						"aws:SourceAccount": accountID,
+					},
+				},
+			},
+		},
+	}
+	b, err := json.Marshal(doc)
+	if err != nil {
+		return "", fmt.Errorf("marshalling gateway trust policy: %w", err)
+	}
+	return string(b), nil
+}
+
+// verifyGatewayTrustPolicy ensures an existing IAM role's AssumeRolePolicyDocument
+// trusts ecs.amazonaws.com and restricts assumption to accountID via aws:SourceAccount
+// (or aws:SourceArn scoped to accountID) to prevent confused deputy attacks.
+func verifyGatewayTrustPolicy(rawDoc, accountID string) error {
+	if rawDoc == "" {
+		return fmt.Errorf("role has an empty assume role policy document")
+	}
+	decoded, err := url.QueryUnescape(rawDoc)
+	if err != nil {
+		// Fall back to rawDoc if it wasn't URL-encoded
+		decoded = rawDoc
+	}
+
+	var doc struct {
+		Statement json.RawMessage `json:"Statement"`
+	}
+	if err := json.Unmarshal([]byte(decoded), &doc); err != nil {
+		return fmt.Errorf("parsing role assume role policy document: %w", err)
+	}
+
+	var stmts []iamTrustPolicyStatement
+	if err := json.Unmarshal(doc.Statement, &stmts); err != nil {
+		var single iamTrustPolicyStatement
+		if err2 := json.Unmarshal(doc.Statement, &single); err2 != nil {
+			return fmt.Errorf("parsing role trust policy statements: %w", err)
+		}
+		stmts = []iamTrustPolicyStatement{single}
+	}
+
+	foundECSAllow := false
+	for _, stmt := range stmts {
+		if !strings.EqualFold(stmt.Effect, "Allow") {
+			continue
+		}
+		if !principalIncludesService(stmt.Principal, "ecs.amazonaws.com") {
+			continue
+		}
+		foundECSAllow = true
+		if !conditionRestrictsAccount(stmt.Condition, accountID) {
+			return fmt.Errorf("existing role trust policy allows ecs.amazonaws.com without restricting aws:SourceAccount to %s", accountID)
+		}
+	}
+	if !foundECSAllow {
+		return fmt.Errorf("existing role trust policy does not allow ecs.amazonaws.com to assume the role")
+	}
+	return nil
+}
+
+func principalIncludesService(principal map[string]any, service string) bool {
+	if principal == nil {
+		return false
+	}
+	svc, ok := principal["Service"]
+	if !ok {
+		return false
+	}
+	switch v := svc.(type) {
+	case string:
+		return strings.EqualFold(v, service)
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok && strings.EqualFold(s, service) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func conditionRestrictsAccount(cond map[string]map[string]any, accountID string) bool {
+	if len(cond) == 0 {
+		return false
+	}
+	for op, kvs := range cond {
+		if !strings.EqualFold(op, "StringEquals") && !strings.EqualFold(op, "ArnLike") && !strings.EqualFold(op, "ArnEquals") {
+			continue
+		}
+		for k, v := range kvs {
+			if strings.EqualFold(k, "aws:SourceAccount") && strings.EqualFold(op, "StringEquals") {
+				if valueMatchesSingle(v, accountID) {
+					return true
+				}
+			}
+			if strings.EqualFold(k, "aws:SourceArn") {
+				if valueMatchesAccountARN(v, accountID) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func valueMatchesSingle(v any, expected string) bool {
+	switch val := v.(type) {
+	case string:
+		return val == expected
+	case []any:
+		if len(val) != 1 {
+			return false
+		}
+		s, ok := val[0].(string)
+		return ok && s == expected
+	}
+	return false
+}
+
+func valueMatchesAccountARN(v any, accountID string) bool {
+	check := func(s string) bool {
+		parts := strings.SplitN(s, ":", 6)
+		return len(parts) >= 5 && parts[0] == "arn" && parts[4] == accountID
+	}
+	switch val := v.(type) {
+	case string:
+		return check(val)
+	case []any:
+		if len(val) == 0 {
+			return false
+		}
+		for _, item := range val {
+			s, ok := item.(string)
+			if !ok || !check(s) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // EnsureGatewayInfrastructureRole ensures an IAM role for ECS Gateway exists and returns its ARN.
 // If roleArnOrName is empty, it checks for "ecsInfrastructureRoleForGateways".
-// If the role does not exist, it automatically creates it with the trusted ECS entity and
-// attaches the AmazonECSInfrastructureRoleForGatewayHostSharedALB policy.
+// If the role does not exist, it automatically creates it with the trusted ECS entity scoped
+// to the caller's AWS account ID and attaches the AmazonECSInfrastructureRoleForGatewayHostSharedALB policy.
 func (c *Client) EnsureGatewayInfrastructureRole(ctx context.Context, roleArnOrName string) (string, error) {
 	if roleArnOrName != "" && strings.HasPrefix(roleArnOrName, "arn:aws:iam::") && !strings.HasSuffix(roleArnOrName, "/"+defaultGatewayRoleName) {
 		return roleArnOrName, nil
@@ -44,6 +208,18 @@ func (c *Client) EnsureGatewayInfrastructureRole(ctx context.Context, roleArnOrN
 			return roleArnOrName, nil
 		}
 		return "arn:aws:iam::123456789012:role/" + defaultGatewayRoleName, nil
+	}
+
+	if c.sts == nil {
+		return "", fmt.Errorf("cannot verify AWS account ID for gateway infrastructure role: STS client is unavailable")
+	}
+	callerOut, err := c.sts.GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+	if err != nil {
+		return "", fmt.Errorf("resolving AWS account ID via sts:GetCallerIdentity to scope gateway role trust policy: %w", err)
+	}
+	accountID := aws.ToString(callerOut.Account)
+	if accountID == "" {
+		return "", fmt.Errorf("sts:GetCallerIdentity returned an empty AWS account ID")
 	}
 
 	roleName := roleArnOrName
@@ -58,28 +234,30 @@ func (c *Client) EnsureGatewayInfrastructureRole(ctx context.Context, roleArnOrN
 		RoleName: aws.String(roleName),
 	})
 	if err == nil && getOut.Role != nil {
-		_, _ = c.iam.AttachRolePolicy(ctx, &iam.AttachRolePolicyInput{
+		if err := verifyGatewayTrustPolicy(aws.ToString(getOut.Role.AssumeRolePolicyDocument), accountID); err != nil {
+			return "", fmt.Errorf("refusing to reuse IAM role %q: %w (update its trust policy or specify an explicit --infra-role-arn)", roleName, err)
+		}
+		if _, err := c.iam.AttachRolePolicy(ctx, &iam.AttachRolePolicyInput{
 			RoleName:  aws.String(roleName),
 			PolicyArn: aws.String(ecsGatewayPolicy),
-		})
+		}); err != nil {
+			return "", fmt.Errorf("attaching gateway policy to existing role %q: %w", roleName, err)
+		}
 		return aws.ToString(getOut.Role.Arn), nil
 	}
 	if err != nil && !isIAMMissing(err) {
 		return "", fmt.Errorf("checking IAM role %q: %w", roleName, err)
 	}
 
-	fmt.Printf("Provisioning IAM role %q for ECS Gateway...\n", roleName)
-	var accountID string
-	if c.sts != nil {
-		callerOut, err := c.sts.GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
-		if err == nil && callerOut.Account != nil {
-			accountID = aws.ToString(callerOut.Account)
-		}
+	trustPolicy, err := gatewayTrustPolicy(accountID)
+	if err != nil {
+		return "", err
 	}
 
+	fmt.Printf("Provisioning IAM role %q for ECS Gateway...\n", roleName)
 	createOut, err := c.iam.CreateRole(ctx, &iam.CreateRoleInput{
 		RoleName:                 aws.String(roleName),
-		AssumeRolePolicyDocument: aws.String(gatewayTrustPolicy(accountID)),
+		AssumeRolePolicyDocument: aws.String(trustPolicy),
 		Description:              aws.String("ECS infrastructure role for gateways managed by ecsctl"),
 	})
 	if err != nil {
@@ -459,6 +637,14 @@ func (c *Client) DescribeGatewayResource(ctx context.Context, nameOrArn string) 
 				IPAddressType:        string(alb.NetworkConfiguration.IpAddressType),
 			}
 		}
+		if alb.AccessLogs != nil {
+			if s3Dest, ok := alb.AccessLogs.Destination.(*types.GatewayElbAccessLogDestinationMemberS3); ok {
+				cfg.Configuration.HostSharedAlb.AccessLogs = &ecscfg.GatewayAccessLogsConfig{
+					S3BucketName: aws.ToString(s3Dest.Value.Bucket),
+					S3Prefix:     aws.ToString(s3Dest.Value.Prefix),
+				}
+			}
+		}
 	}
 
 	clusters, err := c.ListGatewayClusters(ctx, nameOrArn)
@@ -481,7 +667,9 @@ func (c *Client) DescribeGatewayResource(ctx context.Context, nameOrArn string) 
 	}, nil
 }
 
-// ReconcileGateway compares a desired gateway configuration with AWS and reports drift.
+// ReconcileGateway compares a desired gateway configuration with AWS, reports drift
+// across security and network fields, and reconciles supported mutable settings
+// (cluster associations and tags) when dryRun is false.
 func (c *Client) ReconcileGateway(ctx context.Context, desired *ecscfg.GatewayConfig, dryRun bool) (bool, error) {
 	gw, err := c.DescribeGateway(ctx, desired.Name)
 	if err != nil {
@@ -489,43 +677,140 @@ func (c *Client) ReconcileGateway(ctx context.Context, desired *ecscfg.GatewayCo
 	}
 
 	var hasDrift bool
+	var immutableDrifts []string
 
-	if desired.DeletionProtection != nil && gw.DeletionProtection != nil && *desired.DeletionProtection != *gw.DeletionProtection {
-		if dryRun {
-			fmt.Printf("~ Gateway %q deletionProtection differs (AWS: %v, Config: %v)\n", desired.Name, *gw.DeletionProtection, *desired.DeletionProtection)
+	if desired.DeletionProtection != nil && (gw.DeletionProtection == nil || *desired.DeletionProtection != *gw.DeletionProtection) {
+		var liveVal any = nil
+		if gw.DeletionProtection != nil {
+			liveVal = *gw.DeletionProtection
 		}
+		fmt.Printf("~ Gateway %q deletionProtection differs (AWS: %v, Config: %v)\n", desired.Name, liveVal, *desired.DeletionProtection)
+		immutableDrifts = append(immutableDrifts, "deletionProtection")
 		hasDrift = true
 	}
 
-	clusters, err := c.ListGatewayClusters(ctx, desired.Name)
-	if err == nil {
-		clusterSet := make(map[string]bool, len(clusters))
-		for _, cl := range clusters {
-			clusterSet[cl] = true
+	if desired.Configuration != nil && desired.Configuration.HostSharedAlb != nil {
+		wantAlb := desired.Configuration.HostSharedAlb
+		var liveAlb types.DescribeGatewayAlbConfiguration
+		hasLiveAlb := false
+		if albMember, ok := gw.Configuration.(*types.DescribeGatewayConfigurationMemberHostSharedAlb); ok {
+			liveAlb = albMember.Value
+			hasLiveAlb = true
 		}
-		for _, cl := range desired.Clusters {
-			if !clusterSet[cl] {
-				if dryRun {
-					fmt.Printf("~ Gateway %q missing cluster association: %s\n", desired.Name, cl)
+
+		if wantAlb.Scheme != "" && (!hasLiveAlb || string(liveAlb.Scheme) != wantAlb.Scheme) {
+			fmt.Printf("~ Gateway %q scheme differs (AWS: %q, Config: %q)\n", desired.Name, string(liveAlb.Scheme), wantAlb.Scheme)
+			immutableDrifts = append(immutableDrifts, "configuration.hostSharedAlb.scheme")
+			hasDrift = true
+		}
+
+		liveWebACL := ""
+		if hasLiveAlb {
+			liveWebACL = aws.ToString(liveAlb.WebACLArn)
+		}
+		if wantAlb.WebACLArn != liveWebACL {
+			fmt.Printf("~ Gateway %q webACLArn differs (AWS: %q, Config: %q)\n", desired.Name, liveWebACL, wantAlb.WebACLArn)
+			immutableDrifts = append(immutableDrifts, "configuration.hostSharedAlb.webACLArn")
+			hasDrift = true
+		}
+
+		if wantAlb.MaxAlbCount > 0 && (!hasLiveAlb || aws.ToInt32(liveAlb.MaxAlbCount) != wantAlb.MaxAlbCount) {
+			fmt.Printf("~ Gateway %q maxAlbCount differs (AWS: %d, Config: %d)\n", desired.Name, aws.ToInt32(liveAlb.MaxAlbCount), wantAlb.MaxAlbCount)
+			immutableDrifts = append(immutableDrifts, "configuration.hostSharedAlb.maxAlbCount")
+			hasDrift = true
+		}
+
+		if wantAlb.Network != nil {
+			var liveSubnets []string
+			var liveSG, liveIPType string
+			if hasLiveAlb && liveAlb.NetworkConfiguration != nil {
+				liveSubnets = liveAlb.NetworkConfiguration.Subnets
+				liveSG = aws.ToString(liveAlb.NetworkConfiguration.InboundSecurityGroup)
+				liveIPType = string(liveAlb.NetworkConfiguration.IpAddressType)
+			}
+			if len(wantAlb.Network.Subnets) > 0 && !stringSlicesEqual(liveSubnets, wantAlb.Network.Subnets) {
+				fmt.Printf("~ Gateway %q network.subnets differ (AWS: %v, Config: %v)\n", desired.Name, liveSubnets, wantAlb.Network.Subnets)
+				immutableDrifts = append(immutableDrifts, "configuration.hostSharedAlb.network.subnets")
+				hasDrift = true
+			}
+			if wantAlb.Network.InboundSecurityGroup != "" && liveSG != wantAlb.Network.InboundSecurityGroup {
+				fmt.Printf("~ Gateway %q network.inboundSecurityGroup differs (AWS: %q, Config: %q)\n", desired.Name, liveSG, wantAlb.Network.InboundSecurityGroup)
+				immutableDrifts = append(immutableDrifts, "configuration.hostSharedAlb.network.inboundSecurityGroup")
+				hasDrift = true
+			}
+			if wantAlb.Network.IPAddressType != "" && liveIPType != wantAlb.Network.IPAddressType {
+				fmt.Printf("~ Gateway %q network.ipAddressType differs (AWS: %q, Config: %q)\n", desired.Name, liveIPType, wantAlb.Network.IPAddressType)
+				immutableDrifts = append(immutableDrifts, "configuration.hostSharedAlb.network.ipAddressType")
+				hasDrift = true
+			}
+		}
+
+		if wantAlb.AccessLogs != nil {
+			var liveBucket, livePrefix string
+			if hasLiveAlb && liveAlb.AccessLogs != nil {
+				if s3Dest, ok := liveAlb.AccessLogs.Destination.(*types.GatewayElbAccessLogDestinationMemberS3); ok {
+					liveBucket = aws.ToString(s3Dest.Value.Bucket)
+					livePrefix = aws.ToString(s3Dest.Value.Prefix)
 				}
+			}
+			if wantAlb.AccessLogs.S3BucketName != liveBucket || wantAlb.AccessLogs.S3Prefix != livePrefix {
+				fmt.Printf("~ Gateway %q accessLogs differ (AWS: s3://%s/%s, Config: s3://%s/%s)\n",
+					desired.Name, liveBucket, livePrefix, wantAlb.AccessLogs.S3BucketName, wantAlb.AccessLogs.S3Prefix)
+				immutableDrifts = append(immutableDrifts, "configuration.hostSharedAlb.accessLogs")
 				hasDrift = true
 			}
 		}
 	}
 
-	if desired.Tags != nil {
-		liveTags := make(map[string]string, len(gw.Tags))
-		for _, t := range gw.Tags {
-			liveTags[aws.ToString(t.Key)] = aws.ToString(t.Value)
+	var missingClusters []string
+	clusters, err := c.ListGatewayClusters(ctx, desired.Name)
+	if err != nil {
+		return hasDrift, fmt.Errorf("listing gateway cluster associations: %w", err)
+	}
+	clusterSet := make(map[string]bool, len(clusters))
+	for _, cl := range clusters {
+		clusterSet[cl] = true
+		if idx := strings.LastIndex(cl, "/"); idx >= 0 {
+			clusterSet[cl[idx+1:]] = true
 		}
-		for k, v := range desired.Tags {
-			if liveTags[k] != v {
-				if dryRun {
-					fmt.Printf("~ Gateway %q tag %q differs (AWS: %q, Config: %q)\n", desired.Name, k, liveTags[k], v)
-				}
-				hasDrift = true
-			}
+	}
+	for _, cl := range desired.Clusters {
+		if !clusterSet[cl] {
+			fmt.Printf("~ Gateway %q missing cluster association: %s\n", desired.Name, cl)
+			missingClusters = append(missingClusters, cl)
+			hasDrift = true
 		}
+	}
+
+	tagsDrift := false
+	if desired.Tags != nil && !tagsEqual(gw.Tags, desired.Tags) {
+		fmt.Printf("~ Gateway %q tags differ\n", desired.Name)
+		tagsDrift = true
+		hasDrift = true
+	}
+
+	if dryRun || !hasDrift {
+		return hasDrift, nil
+	}
+
+	gwTarget := aws.ToString(gw.GatewayArn)
+	if gwTarget == "" {
+		gwTarget = desired.Name
+	}
+	for _, cl := range missingClusters {
+		if err := c.AssociateGatewayWithCluster(ctx, gwTarget, cl); err != nil {
+			return hasDrift, err
+		}
+		fmt.Printf("✓ Associated gateway %q with cluster %q.\n", desired.Name, cl)
+	}
+	if tagsDrift {
+		if err := c.reconcileTags(ctx, gwTarget, gw.Tags, desired.Tags); err != nil {
+			return hasDrift, fmt.Errorf("reconciling gateway tags: %w", err)
+		}
+		fmt.Printf("✓ Reconciled tags on gateway %q.\n", desired.Name)
+	}
+	if len(immutableDrifts) > 0 {
+		return hasDrift, fmt.Errorf("gateway %q has drifted immutable configuration field(s) that cannot be updated in place: %s", desired.Name, strings.Join(immutableDrifts, ", "))
 	}
 
 	return hasDrift, nil

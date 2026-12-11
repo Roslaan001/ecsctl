@@ -30,7 +30,16 @@ import (
 	"github.com/aws/smithy-go"
 )
 
-// ResourceType identifies the kind of ECS resource tracked in state.
+const (
+	maxStateFileBytes = 50 * 1024 * 1024 // 50 MiB
+	maxLockFileBytes  = 1 * 1024 * 1024  // 1 MiB
+)
+
+type lockDocument struct {
+	LockID   string `json:"lockId"`
+	LockedBy string `json:"lockedBy"`
+	LockedAt string `json:"lockedAt"`
+}
 type ResourceType string
 
 const (
@@ -120,9 +129,12 @@ func (b *Backend) Load(ctx context.Context) (*State, error) {
 	}
 	defer func() { _ = out.Body.Close() }()
 
-	data, err := io.ReadAll(out.Body)
+	data, err := io.ReadAll(io.LimitReader(out.Body, maxStateFileBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading state body: %w", err)
+	}
+	if int64(len(data)) > maxStateFileBytes {
+		return nil, fmt.Errorf("state object s3://%s/%s exceeds maximum allowed size of %d bytes", b.bucket, b.stateKey, maxStateFileBytes)
 	}
 
 	var st State
@@ -178,7 +190,14 @@ func (b *Backend) Lock(ctx context.Context) error {
 		return fmt.Errorf("creating lock token: %w", err)
 	}
 	lockID := hex.EncodeToString(tokenBytes[:])
-	body := []byte(fmt.Sprintf(`{"lockId":%q,"lockedBy":%q,"lockedAt":%q}`, lockID, caller, time.Now().UTC().Format(time.RFC3339)))
+	body, err := json.Marshal(lockDocument{
+		LockID:   lockID,
+		LockedBy: caller,
+		LockedAt: time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		return fmt.Errorf("marshalling lock document: %w", err)
+	}
 
 	input := &s3.PutObjectInput{
 		Bucket:      aws.String(b.bucket),
@@ -238,8 +257,25 @@ func (b *Backend) ForceUnlock(ctx context.Context) error {
 	return err
 }
 
-// lockInfo reads who holds the lock for a better error message.
-func (b *Backend) lockInfo(ctx context.Context) (string, error) {
+// ForceUnlockWithID removes a lock only if its lockId matches expectedLockID
+// (or unconditionally when expectedLockID is empty).
+func (b *Backend) ForceUnlockWithID(ctx context.Context, expectedLockID string) error {
+	if expectedLockID != "" {
+		doc, exists, err := b.readLockDocument(ctx)
+		if err != nil {
+			return fmt.Errorf("reading current lock for verification: %w", err)
+		}
+		if !exists {
+			return nil
+		}
+		if doc.LockID != expectedLockID {
+			return fmt.Errorf("lock ID mismatch: active lock has ID %q, expected %q", doc.LockID, expectedLockID)
+		}
+	}
+	return b.ForceUnlock(ctx)
+}
+
+func (b *Backend) readLockDocument(ctx context.Context) (lockDocument, bool, error) {
 	out, err := b.s3.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(b.bucket),
 		Key:    aws.String(b.lockKey),
@@ -247,22 +283,39 @@ func (b *Backend) lockInfo(ctx context.Context) (string, error) {
 	if err != nil {
 		var apiErr smithy.APIError
 		if errors.As(err, &apiErr) && (apiErr.ErrorCode() == "NoSuchKey" || apiErr.ErrorCode() == "NotFound") {
-			return "not locked", nil
+			return lockDocument{}, false, nil
 		}
-		return "unknown", err
+		return lockDocument{}, false, err
 	}
 	defer func() { _ = out.Body.Close() }()
-	data, _ := io.ReadAll(out.Body)
-
-	var info struct {
-		LockedBy string `json:"lockedBy"`
-		LockedAt string `json:"lockedAt"`
+	data, err := io.ReadAll(io.LimitReader(out.Body, maxLockFileBytes+1))
+	if err != nil {
+		return lockDocument{}, true, fmt.Errorf("reading lock body: %w", err)
 	}
-	_ = json.Unmarshal(data, &info)
-	if info.LockedBy == "" {
+	if int64(len(data)) > maxLockFileBytes {
+		return lockDocument{}, true, fmt.Errorf("lock object exceeds maximum allowed size of %d bytes", maxLockFileBytes)
+	}
+	var doc lockDocument
+	_ = json.Unmarshal(data, &doc)
+	return doc, true, nil
+}
+
+// lockInfo reads who holds the lock for a better error message.
+func (b *Backend) lockInfo(ctx context.Context) (string, error) {
+	doc, exists, err := b.readLockDocument(ctx)
+	if err != nil {
+		return "unknown", err
+	}
+	if !exists {
+		return "not locked", nil
+	}
+	if doc.LockedBy == "" {
 		return "unknown", nil
 	}
-	return fmt.Sprintf("%s (since %s)", info.LockedBy, info.LockedAt), nil
+	if doc.LockID != "" {
+		return fmt.Sprintf("%s (since %s, lockId: %s)", doc.LockedBy, doc.LockedAt, doc.LockID), nil
+	}
+	return fmt.Sprintf("%s (since %s)", doc.LockedBy, doc.LockedAt), nil
 }
 
 // currentUser returns the OS username for lock metadata.

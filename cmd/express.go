@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"context"
 	"fmt"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
@@ -15,6 +14,7 @@ import (
 var expressFile, expressARN string
 var expressListCluster string
 var expressWait bool
+var expressDeleteDryRun, expressDeleteYes bool
 
 var expressCmd = &cobra.Command{Use: "express", Short: "Manage ECS Express Mode services"}
 
@@ -26,18 +26,19 @@ var expressCreateCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		session, err := beginStateSession(context.Background())
+		ctx := cmd.Context()
+		session, err := beginStateSession(ctx)
 		if err != nil {
 			return fmt.Errorf("locking remote state: %w", err)
 		}
 		if session != nil {
 			defer closeStateSessionOnReturn(session, &runErr, "releasing remote state lock")
 		}
-		client, err := ecsaws.NewECSClient(context.Background(), region, profile)
+		client, err := ecsaws.NewECSClient(ctx, region, profile)
 		if err != nil {
 			return err
 		}
-		arn, err := client.CreateExpressService(context.Background(), cfg)
+		arn, err := client.CreateExpressService(ctx, cfg)
 		if err != nil {
 			return err
 		}
@@ -49,10 +50,10 @@ var expressCreateCmd = &cobra.Command{
 		}
 		if expressWait {
 			fmt.Println("Waiting for service to become active...")
-			if err := client.WaitForExpressService(context.Background(), arn); err != nil {
+			if err := client.WaitForExpressService(ctx, arn); err != nil {
 				return err
 			}
-			service, err := client.DescribeExpressService(context.Background(), arn)
+			service, err := client.DescribeExpressService(ctx, arn)
 			if err != nil {
 				return err
 			}
@@ -69,18 +70,19 @@ var expressUpdateCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		session, err := beginStateSession(context.Background())
+		ctx := cmd.Context()
+		session, err := beginStateSession(ctx)
 		if err != nil {
 			return fmt.Errorf("locking remote state: %w", err)
 		}
 		if session != nil {
 			defer closeStateSessionOnReturn(session, &runErr, "releasing remote state lock")
 		}
-		client, err := ecsaws.NewECSClient(context.Background(), region, profile)
+		client, err := ecsaws.NewECSClient(ctx, region, profile)
 		if err != nil {
 			return err
 		}
-		if err := client.UpdateExpressService(context.Background(), expressARN, cfg); err != nil {
+		if err := client.UpdateExpressService(ctx, expressARN, cfg); err != nil {
 			return err
 		}
 		fmt.Printf("Updated Express service %s\n", expressARN)
@@ -90,10 +92,10 @@ var expressUpdateCmd = &cobra.Command{
 			}
 		}
 		if expressWait {
-			if err := client.WaitForExpressService(context.Background(), expressARN); err != nil {
+			if err := client.WaitForExpressService(ctx, expressARN); err != nil {
 				return err
 			}
-			service, err := client.DescribeExpressService(context.Background(), expressARN)
+			service, err := client.DescribeExpressService(ctx, expressARN)
 			if err != nil {
 				return err
 			}
@@ -104,11 +106,12 @@ var expressUpdateCmd = &cobra.Command{
 }
 
 var expressDescribeCmd = &cobra.Command{Use: "describe", Short: "Show an ECS Express Mode service", RunE: func(cmd *cobra.Command, args []string) error {
-	client, err := ecsaws.NewECSClient(context.Background(), region, profile)
+	ctx := cmd.Context()
+	client, err := ecsaws.NewECSClient(ctx, region, profile)
 	if err != nil {
 		return err
 	}
-	service, err := client.DescribeExpressService(context.Background(), expressARN)
+	service, err := client.DescribeExpressService(ctx, expressARN)
 	if err != nil {
 		return err
 	}
@@ -125,11 +128,12 @@ var expressDescribeCmd = &cobra.Command{Use: "describe", Short: "Show an ECS Exp
 }}
 
 var expressListCmd = &cobra.Command{Use: "list", Short: "List ECS Express Mode services", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
-	client, err := ecsaws.NewECSClient(context.Background(), region, profile)
+	ctx := cmd.Context()
+	client, err := ecsaws.NewECSClient(ctx, region, profile)
 	if err != nil {
 		return err
 	}
-	services, err := client.ListExpressServices(context.Background(), expressListCluster)
+	services, err := client.ListExpressServices(ctx, expressListCluster)
 	if err != nil {
 		return err
 	}
@@ -187,18 +191,28 @@ func printExpressIngress(service *types.ECSExpressGatewayService) {
 }
 
 var expressDeleteCmd = &cobra.Command{Use: "delete", Short: "Delete an ECS Express Mode service", RunE: func(cmd *cobra.Command, args []string) (runErr error) {
-	session, err := beginStateSession(context.Background())
+	if expressDeleteDryRun {
+		fmt.Printf("[dry-run] Would delete ECS Express service %q in %s.\n", expressARN, selectedRegion())
+		return nil
+	}
+	if !expressDeleteYes {
+		if err := confirmDelete(cmd, "express service", expressARN); err != nil {
+			return err
+		}
+	}
+	ctx := cmd.Context()
+	session, err := beginStateSession(ctx)
 	if err != nil {
 		return fmt.Errorf("locking remote state: %w", err)
 	}
 	if session != nil {
 		defer closeStateSessionOnReturn(session, &runErr, "releasing remote state lock")
 	}
-	client, err := ecsaws.NewECSClient(context.Background(), region, profile)
+	client, err := ecsaws.NewECSClient(ctx, region, profile)
 	if err != nil {
 		return err
 	}
-	if err := client.DeleteExpressService(context.Background(), expressARN); err != nil {
+	if err := client.DeleteExpressService(ctx, expressARN); err != nil {
 		return err
 	}
 	fmt.Printf("Deletion started for Express service %s\n", expressARN)
@@ -224,6 +238,8 @@ func init() {
 		command.Flags().StringVar(&expressARN, "service-arn", "", "Express service ARN (required)")
 		_ = command.MarkFlagRequired("service-arn")
 	}
+	expressDeleteCmd.Flags().BoolVar(&expressDeleteDryRun, "dry-run", false, "Show what would be deleted without calling AWS")
+	expressDeleteCmd.Flags().BoolVar(&expressDeleteYes, "yes", false, "Skip the confirmation prompt (required in non-interactive use)")
 	expressCmd.AddCommand(expressCreateCmd, expressUpdateCmd, expressDescribeCmd, expressDeleteCmd, expressListCmd)
 	rootCmd.AddCommand(expressCmd)
 }
