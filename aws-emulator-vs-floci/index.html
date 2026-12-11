@@ -1,0 +1,1238 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="A CLI tool for managing Amazon ECS resources, inspired by eksctl.">
+      
+      
+        <meta name="author" content="Roslaan001">
+      
+      
+        <link rel="canonical" href="https://roslaan001.github.io/ecsctl/aws-emulator-vs-floci/">
+      
+      
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.6.14">
+    
+    
+      
+        <title>Testing AWS in CI: Floci vs. The New AWS Emulator (And the IAM Mock Trap) - ecsctl</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.342714a4.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.06af60db.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="blue" data-md-color-accent="blue">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#testing-aws-in-ci-floci-vs-the-new-aws-emulator-and-the-iam-mock-trap" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="ecsctl" class="md-header__button md-logo" aria-label="ecsctl" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            ecsctl
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Testing AWS in CI: Floci vs. The New AWS Emulator (And the IAM Mock Trap)
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="blue" data-md-color-accent="blue"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a4 4 0 0 0-4 4 4 4 0 0 0 4 4 4 4 0 0 0 4-4 4 4 0 0 0-4-4m0 10a6 6 0 0 1-6-6 6 6 0 0 1 6-6 6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="blue" data-md-color-accent="blue"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 18c-.89 0-1.74-.2-2.5-.55C11.56 16.5 13 14.42 13 12s-1.44-4.5-3.5-5.45C10.26 6.2 11.11 6 12 6a6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+            
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href=".." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Getting Started
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../installation/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Installation
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../uninstallation/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Uninstallation
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../declarative/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Declarative Management
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../gateway/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Amazon ECS Gateway
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../express/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  ECS Express Mode
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../commands/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Operations & Commands
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../tasks/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Task Definitions and One-off Tasks
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../inspection/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Resource Inspection
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../state/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Remote State
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../reference/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  CLI Reference
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../releases/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Release Notes and Upgrades
+
+      </a>
+    </li>
+  
+
+      
+    </ul>
+  </div>
+</nav>
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="ecsctl" class="md-nav__button md-logo" aria-label="ecsctl" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    ecsctl
+  </label>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Getting Started
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../installation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Installation
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../uninstallation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Uninstallation
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../declarative/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Declarative Management
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../gateway/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Amazon ECS Gateway
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../express/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    ECS Express Mode
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../commands/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Operations & Commands
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../tasks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Task Definitions and One-off Tasks
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../inspection/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Resource Inspection
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../state/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Remote State
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../reference/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    CLI Reference
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../releases/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    Release Notes and Upgrades
+    
+  </span>
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1-the-local-aws-testing-dilemma" class="md-nav__link">
+    <span class="md-ellipsis">
+      1. The Local AWS Testing Dilemma
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-meet-the-contenders" class="md-nav__link">
+    <span class="md-ellipsis">
+      2. Meet the Contenders
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="2. Meet the Contenders">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#floci" class="md-nav__link">
+    <span class="md-ellipsis">
+      Floci
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#aws-emulator" class="md-nav__link">
+    <span class="md-ellipsis">
+      AWS Emulator
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-the-experiment-setup" class="md-nav__link">
+    <span class="md-ellipsis">
+      3. The Experiment Setup
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="3. The Experiment Setup">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#addressing-the-transport-difference" class="md-nav__link">
+    <span class="md-ellipsis">
+      Addressing the Transport Difference
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-head-to-head-benchmarks" class="md-nav__link">
+    <span class="md-ellipsis">
+      4. Head-to-Head Benchmarks
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-the-surprise-aws-emulator-caught-a-real-bug" class="md-nav__link">
+    <span class="md-ellipsis">
+      5. The Surprise: AWS Emulator Caught a Real Bug
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#6-the-danger-zone-the-iam-mock-trap" class="md-nav__link">
+    <span class="md-ellipsis">
+      6. The Danger Zone: The "IAM Mock Trap"
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="6. The Danger Zone: The &#34;IAM Mock Trap&#34;">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#the-illusion-of-working-iam" class="md-nav__link">
+    <span class="md-ellipsis">
+      The Illusion of Working IAM
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#the-reality-zero-authorization-enforcement" class="md-nav__link">
+    <span class="md-ellipsis">
+      The Reality: Zero Authorization Enforcement
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#what-to-use-for-iam-validation-instead" class="md-nav__link">
+    <span class="md-ellipsis">
+      What to Use for IAM Validation Instead
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#7-the-bleeding-edge-gap" class="md-nav__link">
+    <span class="md-ellipsis">
+      7. The Bleeding-Edge Gap
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#8-recommended-architecture-the-tiered-validation-model" class="md-nav__link">
+    <span class="md-ellipsis">
+      8. Recommended Architecture: The Tiered Validation Model
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="8. Recommended Architecture: The Tiered Validation Model">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#makefile-setup" class="md-nav__link">
+    <span class="md-ellipsis">
+      Makefile Setup
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#9-conclusion" class="md-nav__link">
+    <span class="md-ellipsis">
+      9. Conclusion
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+
+<h1 id="testing-aws-in-ci-floci-vs-the-new-aws-emulator-and-the-iam-mock-trap">Testing AWS in CI: Floci vs. The New AWS Emulator (And the IAM Mock Trap)</h1>
+<p><em>By Roslaan &amp; the ecsctl Engineering Team</em></p>
+<hr />
+<blockquote>
+<p><strong>TL;DR</strong>: We ran a side-by-side dual-track experiment comparing the new official <strong>AWS Emulator</strong> against <strong>Floci</strong> in GitHub Actions CI for <a href="https://github.com/Roslaan001/ecsctl"><code>ecsctl</code></a>. While the AWS Emulator caught a real, silent ECS task definition validation bug that Floci completely missed, it also surfaced a critical reminder: <strong>never rely on local emulators to validate IAM policy authorization.</strong> Here are the benchmark numbers, the engineering tradeoffs, and our recommended tiered testing architecture.</p>
+</blockquote>
+<hr />
+<h2 id="1-the-local-aws-testing-dilemma">1. The Local AWS Testing Dilemma</h2>
+<p>Every team building tools or microservices against AWS eventually confronts the same testing dilemma:</p>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>flowchart TD
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    A["AWS Testing Strategy"] --&gt; B["Mock SDK Clients in Unit Tests"]
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    A --&gt; C["Local Emulators (Docker)"]
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    A --&gt; D["Real AWS Cloud Sandbox"]
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>
+</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    B --&gt; B1["⚡ Blazing fast (ms)&lt;br/&gt;❌ Zero API contract fidelity"]
+</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    C --&gt; C1["🚀 Fast iteration, runs in CI&lt;br/&gt;⚠️ Behavior depends on emulator accuracy"]
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    D --&gt; D1["🎯 100% fidelity&lt;br/&gt;💸 High latency, costs, credential management"]
+</span></code></pre></div>
+<p>For <a href="https://github.com/Roslaan001/ecsctl"><code>ecsctl</code></a>—an open-source CLI for managing Amazon ECS services, task definitions, and gateway resources—unit testing with Go interfaces only gets us so far. We need integration tests that verify actual HTTP/JSON requests against the AWS API wire format without provisioning real infrastructure for every commit.</p>
+<p>For years, tools like <strong>LocalStack</strong> and <strong>Floci</strong> have filled this gap. Recently, AWS introduced its official <strong>AWS Emulator</strong>. We decided to pit Floci and the AWS Emulator against each other in a head-to-head dual-track experiment in both our local developer environment and GitHub Actions CI.</p>
+<hr />
+<h2 id="2-meet-the-contenders">2. Meet the Contenders</h2>
+<h3 id="floci">Floci</h3>
+<ul>
+<li><strong>What it is</strong>: An ultra-lightweight, high-performance mock server for common AWS APIs.</li>
+<li><strong>Engine</strong>: Custom in-memory Go daemon.</li>
+<li><strong>Docker Image</strong>: <code>floci/floci:2.1.0</code> (~30 MiB).</li>
+<li><strong>Transport</strong>: Plain HTTP on port <code>4566</code>.</li>
+<li><strong>Target Persona</strong>: Developers who want instant test startup with zero configuration overhead.</li>
+</ul>
+<h3 id="aws-emulator">AWS Emulator</h3>
+<ul>
+<li><strong>What it is</strong>: The official local AWS emulator published by AWS (distributed as an RPM from <code>downloads.aws.com</code> and containerized via our own <code>Dockerfile.aws-emulator</code> on <code>public.ecr.aws/amazonlinux/amazonlinux:2023-minimal</code>).</li>
+<li><strong>Engine</strong>: Built directly against AWS Smithy service models.</li>
+<li><strong>Docker Image</strong>: ~295 MiB (uncompressed installed size).</li>
+<li><strong>Transport</strong>: HTTPS on port <code>9297</code> with a built-in self-signed Certificate Authority (CA).</li>
+<li><strong>Target Persona</strong>: Teams looking for strict API contract fidelity, official AWS parameter validation, and verified software provenance.</li>
+</ul>
+<hr />
+<h2 id="3-the-experiment-setup">3. The Experiment Setup</h2>
+<p>To ensure a fair comparison, we abstracted our integration test suite in Go so the exact same lifecycle ran against both emulators without modifying test logic:</p>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>sequenceDiagram
+</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>    autonumber
+</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>    participant Go as Go Test Suite (pkg/aws)
+</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>    participant Emu as Local Emulator (Floci or AWS Emulator)
+</span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>
+</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>    Go-&gt;&gt;Emu: CreateCluster ("ecsctl-ci-cluster")
+</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a>    Emu--&gt;&gt;Go: 200 OK (Cluster ARN)
+</span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>    Go-&gt;&gt;Emu: RegisterTaskDefinition (Family: "app", Container: "web")
+</span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a>    Emu--&gt;&gt;Go: 200 OK (TaskDefinition ARN)
+</span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>    Go-&gt;&gt;Emu: CreateService (Service: "web-svc", DesiredCount: 1)
+</span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a>    Emu--&gt;&gt;Go: 200 OK (Service ARN)
+</span><span id="__span-1-12"><a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a>    Go-&gt;&gt;Emu: ListServices (Cluster: "ecsctl-ci-cluster")
+</span><span id="__span-1-13"><a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a>    Emu--&gt;&gt;Go: 200 OK (Array of Service ARNs)
+</span><span id="__span-1-14"><a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a>    Go-&gt;&gt;Emu: DeleteService (Service: "web-svc", Force: true)
+</span><span id="__span-1-15"><a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a>    Emu--&gt;&gt;Go: 200 OK
+</span></code></pre></div>
+<h3 id="addressing-the-transport-difference">Addressing the Transport Difference</h3>
+<ul>
+<li><strong>Floci</strong>: Accepts plain HTTP. We configure our AWS SDK client endpoint to <code>http://127.0.0.1:4566</code>.</li>
+<li><strong>AWS Emulator</strong>: Enforces HTTPS. The emulator generates its own internal root CA on startup. To avoid disabling TLS verification in production client paths, our CI workflow extracts the container's CA certificate and registers it in the host cert pool:</li>
+</ul>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="p p-Indicator">-</span><span class="w"> </span><span class="nt">name</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Setup AWS Emulator TLS CA</span>
+</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="w">  </span><span class="nt">run</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">|</span>
+</span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="w">    </span><span class="no"># The emulator writes its generated CA to its port-specific runtime directory</span>
+</span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a><span class="w">    </span><span class="no">docker cp aws-emulator:/home/emulator/.aws/emulator/9297/ca.pem /usr/local/share/ca-certificates/aws-emulator.crt</span>
+</span><span id="__span-2-5"><a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="w">    </span><span class="no">sudo update-ca-certificates</span>
+</span></code></pre></div>
+<hr />
+<h2 id="4-head-to-head-benchmarks">4. Head-to-Head Benchmarks</h2>
+<p>We ran both emulators locally and in GitHub Actions runner (<code>ubuntu-latest</code>, <a href="https://github.com/Roslaan001/ecsctl/actions/runs/43723525064">CI Run #43723525064</a>):</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Benchmark Metric</th>
+<th style="text-align: left;">Floci (<code>v2.1.0</code>)</th>
+<th style="text-align: left;">AWS Emulator (<code>latest</code>)</th>
+<th style="text-align: left;">Delta</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><strong>Image Size (Docker)</strong></td>
+<td style="text-align: left;"><code>30.4 MiB</code></td>
+<td style="text-align: left;"><code>295.2 MiB</code></td>
+<td style="text-align: left;">AWS Emulator is <strong>~9.7x larger</strong></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Container Startup Latency</strong></td>
+<td style="text-align: left;"><code>~25 ms</code></td>
+<td style="text-align: left;"><code>~80 ms</code></td>
+<td style="text-align: left;">Floci is <strong>~3.2x faster</strong></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Total CI Job Duration</strong></td>
+<td style="text-align: left;"><code>1m 26s</code></td>
+<td style="text-align: left;"><code>1m 40s</code></td>
+<td style="text-align: left;">Floci is <strong>14s faster</strong></td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Pure Go Test Execution</strong></td>
+<td style="text-align: left;"><code>0.02s</code></td>
+<td style="text-align: left;"><code>0.01s</code></td>
+<td style="text-align: left;">Negligible / Parity</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Default Protocol</strong></td>
+<td style="text-align: left;"><code>HTTP (4566)</code></td>
+<td style="text-align: left;"><code>HTTPS (9297)</code></td>
+<td style="text-align: left;">AWS Emulator mimics real TLS</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>AWS Managed Policies Pre-seeded</strong></td>
+<td style="text-align: left;">No (Returns 404)</td>
+<td style="text-align: left;">Yes (Pre-populated)</td>
+<td style="text-align: left;">AWS Emulator wins</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>Parameter Validation Fidelity</strong></td>
+<td style="text-align: left;">Permissive</td>
+<td style="text-align: left;">Strict (Smithy)</td>
+<td style="text-align: left;">AWS Emulator wins</td>
+</tr>
+</tbody>
+</table>
+<blockquote>
+<p>[!NOTE]
+The 14-second difference in total CI job time was entirely consumed by pulling the larger 295 MiB container image and updating the system CA trust store. Once the daemon is warm, raw API execution latency on both tools is sub-20 milliseconds.</p>
+</blockquote>
+<hr />
+<h2 id="5-the-surprise-aws-emulator-caught-a-real-bug">5. The Surprise: AWS Emulator Caught a Real Bug</h2>
+<p>The most compelling argument for the AWS Emulator happened in the first two minutes of our test run. </p>
+<p>In our test fixture, we registered a standard ECS task definition:</p>
+<div class="language-go highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="nx">input</span><span class="w"> </span><span class="o">:=</span><span class="w"> </span><span class="o">&amp;</span><span class="nx">ecs</span><span class="p">.</span><span class="nx">RegisterTaskDefinitionInput</span><span class="p">{</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="w">    </span><span class="nx">Family</span><span class="p">:</span><span class="w"> </span><span class="nx">awssdk</span><span class="p">.</span><span class="nx">String</span><span class="p">(</span><span class="s">"ecsctl-test-family"</span><span class="p">),</span>
+</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="w">    </span><span class="nx">ContainerDefinitions</span><span class="p">:</span><span class="w"> </span><span class="p">[]</span><span class="nx">types</span><span class="p">.</span><span class="nx">ContainerDefinition</span><span class="p">{</span>
+</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="w">        </span><span class="p">{</span>
+</span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a><span class="w">            </span><span class="nx">Name</span><span class="p">:</span><span class="w">  </span><span class="nx">awssdk</span><span class="p">.</span><span class="nx">String</span><span class="p">(</span><span class="s">"app"</span><span class="p">),</span>
+</span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a><span class="w">            </span><span class="nx">Image</span><span class="p">:</span><span class="w"> </span><span class="nx">awssdk</span><span class="p">.</span><span class="nx">String</span><span class="p">(</span><span class="s">"nginx:latest"</span><span class="p">),</span>
+</span><span id="__span-3-7"><a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a><span class="w">            </span><span class="c1">// Memory was omitted here!</span>
+</span><span id="__span-3-8"><a id="__codelineno-3-8" name="__codelineno-3-8" href="#__codelineno-3-8"></a><span class="w">        </span><span class="p">},</span>
+</span><span id="__span-3-9"><a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a><span class="w">    </span><span class="p">},</span>
+</span><span id="__span-3-10"><a id="__codelineno-3-10" name="__codelineno-3-10" href="#__codelineno-3-10"></a><span class="p">}</span>
+</span></code></pre></div>
+<ul>
+<li><strong>Floci's Response</strong>: <code>HTTP 200 OK</code>. The task definition was accepted and registered.</li>
+<li><strong>AWS Emulator's Response</strong>:
+  <div class="language-text highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>operation error ECS: RegisterTaskDefinition, https response error StatusCode: 400, 
+</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>RequestID: 550e8400-e29b-41d4-a716-446655440000, api error ClientException: 
+</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>Invalid setting for container 'app': memory or memoryReservation must be specified.
+</span></code></pre></div></li>
+</ul>
+<p>Because the AWS Emulator is generated against official AWS Smithy model schemas, it enforces real ECS API constraints. Real Amazon ECS rejects container definitions that omit both <code>Memory</code> and <code>MemoryReservation</code> unless task-level CPU and memory are specified for Fargate.</p>
+<p><strong>Floci's mock implementation had silently allowed invalid configuration to pass.</strong> If an engineer had relied solely on Floci, this task definition would have shipped to staging and failed on real AWS.</p>
+<hr />
+<h2 id="6-the-danger-zone-the-iam-mock-trap">6. The Danger Zone: The "IAM Mock Trap"</h2>
+<p>While parameter validation is high-fidelity, the AWS Emulator introduces a major behavioral trap around AWS Identity &amp; Access Management (IAM).</p>
+<h3 id="the-illusion-of-working-iam">The Illusion of Working IAM</h3>
+<p>When interacting with AWS Emulator:
+1. You can call <code>iam:CreateRole</code> and <code>iam:AttachRolePolicy</code>.
+2. Official AWS managed policy ARNs (such as <code>arn:aws:iam::aws:policy/AmazonECSInfrastructureRoleForGatewayHostSharedALB</code>) are already pre-seeded in the database, avoiding annoying <code>NoSuchEntity</code> 404 errors.
+3. Everything appears to work cleanly.</p>
+<h3 id="the-reality-zero-authorization-enforcement">The Reality: Zero Authorization Enforcement</h3>
+<p>However, <strong>the AWS Emulator does not evaluate IAM policies for authorization.</strong></p>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>flowchart LR
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>    subgraph Real_AWS["Real AWS Cloud"]
+</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>        R1["API Request + Credentials"] --&gt; R2["IAM Policy Engine&lt;br/&gt;(Evaluates Statements, Conditions, Boundaries)"]
+</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a>        R2 -- Denied --&gt; R3["403 AccessDenied"]
+</span><span id="__span-5-5"><a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a>        R2 -- Allowed --&gt; R4["200 Success"]
+</span><span id="__span-5-6"><a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a>    end
+</span><span id="__span-5-7"><a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a>
+</span><span id="__span-5-8"><a id="__codelineno-5-8" name="__codelineno-5-8" href="#__codelineno-5-8"></a>    subgraph Emulator["AWS Emulator / Floci"]
+</span><span id="__span-5-9"><a id="__codelineno-5-9" name="__codelineno-5-9" href="#__codelineno-5-9"></a>        E1["API Request"] --&gt; E2["Schema &amp; Parameter Parser"]
+</span><span id="__span-5-10"><a id="__codelineno-5-10" name="__codelineno-5-10" href="#__codelineno-5-10"></a>        E2 -- Valid Params --&gt; E3["200 Success (Always Allowed!)"]
+</span><span id="__span-5-11"><a id="__codelineno-5-11" name="__codelineno-5-11" href="#__codelineno-5-11"></a>        E2 -- Invalid Params --&gt; E4["400 ClientException"]
+</span><span id="__span-5-12"><a id="__codelineno-5-12" name="__codelineno-5-12" href="#__codelineno-5-12"></a>    end
+</span></code></pre></div>
+<p>If you attach an IAM policy that has:
+- A typo in the <code>Action</code> list,
+- An invalid <code>Condition</code> block (e.g. <code>aws:SourceAccount</code>),
+- Missing permissions for <code>ecs:CreateService</code>,</p>
+<p>...<strong>the AWS Emulator will still return <code>200 OK</code> and execute the action.</strong></p>
+<blockquote>
+<p>[!WARNING]
+Testing IAM policies against local emulators creates a dangerous illusion of security. Never use emulator pass/fail results as proof that your IAM policies are correctly scoped or functional.</p>
+</blockquote>
+<h3 id="what-to-use-for-iam-validation-instead">What to Use for IAM Validation Instead</h3>
+<p>If you need to test IAM policies before deploying:
+1. <strong>AWS IAM Policy Simulator</strong>: Use the <code>aws iam simulate-principal-policy</code> or <code>aws iam simulate-custom-policy</code> APIs. These run through AWS’s actual evaluation engine and test statement logic without deploying live infrastructure.
+2. <strong>Dedicated Cloud Sandbox Account</strong>: Run a disposable smoke test in an isolated AWS sandbox account in your deployment pipeline.</p>
+<hr />
+<h2 id="7-the-bleeding-edge-gap">7. The Bleeding-Edge Gap</h2>
+<p>Another observation during our experiment: when testing cutting-edge features like <strong>Amazon ECS Gateway</strong> (<code>CreateGateway</code>), the AWS Emulator returned:</p>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>501 NotImplemented: operation CreateGateway is scaffolded but not implemented in this emulator
+</span></code></pre></div>
+<p>Even official emulators lag behind recently released AWS services and specialized APIs. Your architecture should always be prepared to mock or bypass unsupported endpoints.</p>
+<hr />
+<h2 id="8-recommended-architecture-the-tiered-validation-model">8. Recommended Architecture: The Tiered Validation Model</h2>
+<p>Rather than choosing between Floci and the AWS Emulator, the best outcome for <a href="https://github.com/Roslaan001/ecsctl"><code>ecsctl</code></a> was adopting a <strong>Tiered Validation Model</strong>:</p>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>flowchart TD
+</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>    subgraph Tier1["Tier 1: Developer Inner Loop"]
+</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a>        T1["make test-floci"]
+</span><span id="__span-7-4"><a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a>        T1Info["30MB container, 25ms boot, plain HTTP&lt;br/&gt;Instant pre-commit verification"]
+</span><span id="__span-7-5"><a id="__codelineno-7-5" name="__codelineno-7-5" href="#__codelineno-7-5"></a>    end
+</span><span id="__span-7-6"><a id="__codelineno-7-6" name="__codelineno-7-6" href="#__codelineno-7-6"></a>
+</span><span id="__span-7-7"><a id="__codelineno-7-7" name="__codelineno-7-7" href="#__codelineno-7-7"></a>    subgraph Tier2["Tier 2: Pull Request CI Gate"]
+</span><span id="__span-7-8"><a id="__codelineno-7-8" name="__codelineno-7-8" href="#__codelineno-7-8"></a>        T2["make test-aws-emulator"]
+</span><span id="__span-7-9"><a id="__codelineno-7-9" name="__codelineno-7-9" href="#__codelineno-7-9"></a>        T2Info["Strict Smithy schema validation&lt;br/&gt;Catches parameter bounds &amp; API shape errors"]
+</span><span id="__span-7-10"><a id="__codelineno-7-10" name="__codelineno-7-10" href="#__codelineno-7-10"></a>    end
+</span><span id="__span-7-11"><a id="__codelineno-7-11" name="__codelineno-7-11" href="#__codelineno-7-11"></a>
+</span><span id="__span-7-12"><a id="__codelineno-7-12" name="__codelineno-7-12" href="#__codelineno-7-12"></a>    subgraph Tier3["Tier 3: Nightly / Staging Cloud Verification"]
+</span><span id="__span-7-13"><a id="__codelineno-7-13" name="__codelineno-7-13" href="#__codelineno-7-13"></a>        T3["Real AWS Sandbox / IAM Simulator"]
+</span><span id="__span-7-14"><a id="__codelineno-7-14" name="__codelineno-7-14" href="#__codelineno-7-14"></a>        T3Info["Verifies real IAM permissions, VPC networking,&lt;br/&gt;and unreleased/unsupported APIs"]
+</span><span id="__span-7-15"><a id="__codelineno-7-15" name="__codelineno-7-15" href="#__codelineno-7-15"></a>    end
+</span><span id="__span-7-16"><a id="__codelineno-7-16" name="__codelineno-7-16" href="#__codelineno-7-16"></a>
+</span><span id="__span-7-17"><a id="__codelineno-7-17" name="__codelineno-7-17" href="#__codelineno-7-17"></a>    Tier1 --&gt; Tier2 --&gt; Tier3
+</span></code></pre></div>
+<h3 id="makefile-setup">Makefile Setup</h3>
+<div class="language-makefile highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="nf">.PHONY</span><span class="o">:</span><span class="w"> </span><span class="n">test</span>-<span class="n">floci</span> <span class="n">test</span>-<span class="n">aws</span>-<span class="n">emulator</span> <span class="n">test</span>-<span class="n">emulators</span>
+</span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a>
+</span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a><span class="nf">test-floci</span><span class="o">:</span>
+</span><span id="__span-8-4"><a id="__codelineno-8-4" name="__codelineno-8-4" href="#__codelineno-8-4"></a><span class="w">    </span>docker<span class="w"> </span>compose<span class="w"> </span>up<span class="w"> </span>-d<span class="w"> </span>floci
+</span><span id="__span-8-5"><a id="__codelineno-8-5" name="__codelineno-8-5" href="#__codelineno-8-5"></a><span class="w">    </span><span class="nv">AWS_ENDPOINT_URL</span><span class="o">=</span>http://localhost:4566<span class="w"> </span>go<span class="w"> </span><span class="nb">test</span><span class="w"> </span>-v<span class="w"> </span>./pkg/aws<span class="w"> </span>-run<span class="w"> </span>TestLocalEmulator
+</span><span id="__span-8-6"><a id="__codelineno-8-6" name="__codelineno-8-6" href="#__codelineno-8-6"></a><span class="w">    </span>docker<span class="w"> </span>compose<span class="w"> </span>down
+</span><span id="__span-8-7"><a id="__codelineno-8-7" name="__codelineno-8-7" href="#__codelineno-8-7"></a>
+</span><span id="__span-8-8"><a id="__codelineno-8-8" name="__codelineno-8-8" href="#__codelineno-8-8"></a><span class="nf">test-aws-emulator</span><span class="o">:</span>
+</span><span id="__span-8-9"><a id="__codelineno-8-9" name="__codelineno-8-9" href="#__codelineno-8-9"></a><span class="w">    </span>docker<span class="w"> </span>compose<span class="w"> </span>-f<span class="w"> </span>docker-compose.aws-emulator.yml<span class="w"> </span>up<span class="w"> </span>-d<span class="w"> </span>--build
+</span><span id="__span-8-10"><a id="__codelineno-8-10" name="__codelineno-8-10" href="#__codelineno-8-10"></a><span class="w">    </span>docker<span class="w"> </span>compose<span class="w"> </span>-f<span class="w"> </span>docker-compose.aws-emulator.yml<span class="w"> </span>cp<span class="w"> </span>aws-emulator:/home/emulator/.aws/emulator/9297/ca.pem<span class="w"> </span>/tmp/ecsctl-aws-emulator-ca.pem
+</span><span id="__span-8-11"><a id="__codelineno-8-11" name="__codelineno-8-11" href="#__codelineno-8-11"></a><span class="w">    </span><span class="nv">AWS_CA_BUNDLE</span><span class="o">=</span>/tmp/ecsctl-aws-emulator-ca.pem<span class="w"> </span><span class="nv">AWS_ENDPOINT_URL</span><span class="o">=</span>https://127.0.0.1:9297<span class="w"> </span>go<span class="w"> </span><span class="nb">test</span><span class="w"> </span>-v<span class="w"> </span>./pkg/aws<span class="w"> </span>-run<span class="w"> </span>TestLocalEmulator
+</span><span id="__span-8-12"><a id="__codelineno-8-12" name="__codelineno-8-12" href="#__codelineno-8-12"></a><span class="w">    </span>docker<span class="w"> </span>compose<span class="w"> </span>-f<span class="w"> </span>docker-compose.aws-emulator.yml<span class="w"> </span>down
+</span><span id="__span-8-13"><a id="__codelineno-8-13" name="__codelineno-8-13" href="#__codelineno-8-13"></a>
+</span><span id="__span-8-14"><a id="__codelineno-8-14" name="__codelineno-8-14" href="#__codelineno-8-14"></a><span class="nf">test-emulators</span><span class="o">:</span><span class="w"> </span><span class="n">test</span>-<span class="n">floci</span> <span class="n">test</span>-<span class="n">aws</span>-<span class="n">emulator</span>
+</span></code></pre></div>
+<hr />
+<h2 id="9-conclusion">9. Conclusion</h2>
+<p>The new AWS Emulator is a massive step forward for local cloud development. Its Smithy-backed parameter validation is far superior to third-party mocks and proactively eliminates deployment-time runtime errors.</p>
+<p>However, keep its limitations in mind:
+- <strong>Keep Floci around</strong> when developer velocity, instant test execution, and minimal disk footprint matter most.
+- <strong>Use AWS Emulator in CI</strong> to guard against invalid API parameters and malformed definitions.
+- <strong>Never trust emulators for IAM authorization</strong>—leave permission auditing to the AWS IAM Policy Simulator and dedicated cloud environments.</p>
+<p><em>Have you experimented with the new AWS Emulator in your CI pipelines? Check out how we implemented dual-track testing in <a href="https://github.com/Roslaan001/ecsctl/pull/60">ecsctl PR #60</a>!</em></p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      <script id="__config" type="application/json">{"base": "..", "features": ["navigation.tabs", "navigation.sections", "navigation.top", "search.suggest", "search.highlight", "content.code.copy", "content.code.annotate"], "search": "../assets/javascripts/workers/search.d50fe291.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.13a4f30d.min.js"></script>
+      
+    
+  </body>
+</html>
