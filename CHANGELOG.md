@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.6.1](https://github.com/Roslaan001/ecsctl/compare/v0.6.0...v0.6.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **security:** remediate threat model findings across CLI and AWS ([#64](https://github.com/Roslaan001/ecsctl/issues/64)) ([4c6e0b6](https://github.com/Roslaan001/ecsctl/commit/4c6e0b69f9c05b1b51ceb449b462e062e70dc798))
+* **test:** retry DeleteCluster on busy AWS Emulator cluster ([#66](https://github.com/Roslaan001/ecsctl/issues/66)) ([724fc5b](https://github.com/Roslaan001/ecsctl/commit/724fc5bc5f32eaa07cfcd77c5ab86af15f47ae9f))
+
+
+### Maintenance
+
+* **deps:** bump actions/setup-go from 7.0.0 to 7.1.0 ([#61](https://github.com/Roslaan001/ecsctl/issues/61)) ([210ce69](https://github.com/Roslaan001/ecsctl/commit/210ce69ea4c7382b85a10943c9f61182b27728b7))
+* **deps:** bump aws-actions/configure-aws-credentials ([#63](https://github.com/Roslaan001/ecsctl/issues/63)) ([082bf78](https://github.com/Roslaan001/ecsctl/commit/082bf78ff21a16fa105fb0641a8cd38dd8ffced8))
+* **deps:** bump the go-dependencies group with 12 updates ([#62](https://github.com/Roslaan001/ecsctl/issues/62)) ([f82810d](https://github.com/Roslaan001/ecsctl/commit/f82810d9b00bde1437f4fa58764aed398e4bac05))
+
 ## [0.6.0](https://github.com/Roslaan001/ecsctl/compare/v0.5.1...v0.6.0) (2026-11-15)
 
 
