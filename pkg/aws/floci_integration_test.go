@@ -4,16 +4,19 @@ package aws
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
 	"github.com/aws/aws-sdk-go-v2/service/ecs/types"
+	"github.com/aws/smithy-go"
 	ecscfg "github.com/roslaan001/ecsctl/pkg/config"
 )
 
@@ -87,8 +90,24 @@ func testLocalEmulatorECSServiceLifecycle(t *testing.T) {
 	t.Cleanup(func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cleanupCancel()
-		if err := client.DeleteCluster(cleanupCtx, cluster, true); err != nil {
-			t.Errorf("delete cluster %q: %v", cluster, err)
+		for {
+			err := client.DeleteCluster(cleanupCtx, cluster, true)
+			if err == nil {
+				return
+			}
+			var apiErr smithy.APIError
+			retryable := (errors.As(err, &apiErr) && apiErr.ErrorCode() == "UpdateInProgressException") ||
+				strings.Contains(err.Error(), "UpdateInProgressException")
+			if !retryable {
+				t.Errorf("delete cluster %q: %v", cluster, err)
+				return
+			}
+			select {
+			case <-cleanupCtx.Done():
+				t.Errorf("delete cluster %q timed out while waiting for cluster attachments: %v", cluster, err)
+				return
+			case <-time.After(250 * time.Millisecond):
+			}
 		}
 	})
 
